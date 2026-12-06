@@ -1,0 +1,466 @@
+name: Build StatusKeep APK
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Write project files
+        run: |
+          mkdir -p app
+          cat > app/build.gradle.kts <<'SK_EOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+          android {
+              namespace = "app.statuskeep"
+              compileSdk = 34
+              defaultConfig {
+                  applicationId = "app.statuskeep"
+                  minSdk = 29
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          dependencies {
+              implementation("androidx.core:core-ktx:1.13.1")
+              implementation("androidx.appcompat:appcompat:1.7.0")
+              implementation("androidx.recyclerview:recyclerview:1.3.2")
+              implementation("androidx.documentfile:documentfile:1.0.1")
+              implementation("com.github.bumptech.glide:glide:4.16.0")
+          }
+          SK_EOF
+          mkdir -p app/src/main
+          cat > app/src/main/AndroidManifest.xml <<'SK_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <application
+                  android:allowBackup="true"
+                  android:icon="@mipmap/ic_launcher"
+                  android:roundIcon="@mipmap/ic_launcher"
+                  android:label="StatusKeep"
+                  android:theme="@style/Theme.StatusKeep">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+                  <activity android:name=".ViewerActivity" android:exported="false" />
+              </application>
+          </manifest>
+          SK_EOF
+          mkdir -p app/src/main/java/app/statuskeep
+          cat > app/src/main/java/app/statuskeep/MainActivity.kt <<'SK_EOF'
+          package app.statuskeep
+
+          import android.content.Context
+          import android.content.Intent
+          import android.net.Uri
+          import android.os.Build
+          import android.provider.DocumentsContract
+          import android.view.LayoutInflater
+          import android.view.View
+          import android.view.ViewGroup
+          import android.widget.Button
+          import android.widget.ImageView
+          import android.widget.TextView
+          import android.widget.Toast
+          import android.os.Bundle
+          import androidx.activity.result.contract.ActivityResultContracts
+          import androidx.appcompat.app.AlertDialog
+          import androidx.appcompat.app.AppCompatActivity
+          import androidx.documentfile.provider.DocumentFile
+          import androidx.recyclerview.widget.GridLayoutManager
+          import androidx.recyclerview.widget.RecyclerView
+          import com.bumptech.glide.Glide
+
+          class MainActivity : AppCompatActivity() {
+              private val items = mutableListOf<Status>()
+              private lateinit var adapter: Adapter
+              private lateinit var empty: TextView
+              private lateinit var saveAll: Button
+
+              private val pickTree = registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+                  if (uri != null) {
+                      contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                      prefs().edit().putString("tree", uri.toString()).apply()
+                      load()
+                  }
+              }
+
+              private fun prefs() = getSharedPreferences("sk", Context.MODE_PRIVATE)
+
+              private fun initialUri(business: Boolean): Uri {
+                  val path = if (Build.VERSION.SDK_INT >= 30) {
+                      if (business) "Android/media/com.whatsapp.w4b/WhatsApp Business/Media/.Statuses"
+                      else "Android/media/com.whatsapp/WhatsApp/Media/.Statuses"
+                  } else {
+                      if (business) "WhatsApp Business/Media/.Statuses" else "WhatsApp/Media/.Statuses"
+                  }
+                  return DocumentsContract.buildDocumentUri("com.android.externalstorage.documents", "primary:$path")
+              }
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  setContentView(R.layout.activity_main)
+                  empty = findViewById(R.id.empty)
+                  saveAll = findViewById(R.id.saveall)
+                  adapter = Adapter(items) { s ->
+                      startActivity(
+                          Intent(this, ViewerActivity::class.java)
+                              .putExtra("uri", s.uri.toString()).putExtra("name", s.name).putExtra("video", s.isVideo)
+                      )
+                  }
+                  findViewById<RecyclerView>(R.id.list).apply {
+                      layoutManager = GridLayoutManager(this@MainActivity, 3)
+                      adapter = this@MainActivity.adapter
+                  }
+                  findViewById<Button>(R.id.choose).setOnClickListener {
+                      AlertDialog.Builder(this)
+                          .setTitle("Which app?")
+                          .setItems(arrayOf("WhatsApp", "WhatsApp Business")) { _, which ->
+                              Toast.makeText(this, "Tap \"Use this folder\", then Allow", Toast.LENGTH_LONG).show()
+                              pickTree.launch(initialUri(which == 1))
+                          }.show()
+                  }
+                  saveAll.setOnClickListener {
+                      val todo = items.filter { !Saver.isSaved(this, it.name) }
+                      Thread {
+                          val ok = todo.count { Saver.save(this, it) }
+                          runOnUiThread {
+                              Toast.makeText(this, "$ok saved to Pictures/Movies › StatusKeep", Toast.LENGTH_LONG).show()
+                              adapter.notifyDataSetChanged()
+                              refreshUi()
+                          }
+                      }.start()
+                  }
+              }
+
+              override fun onResume() {
+                  super.onResume()
+                  load()
+              }
+
+              private fun load() {
+                  val tree = prefs().getString("tree", null)
+                  if (tree == null) { items.clear(); adapter.notifyDataSetChanged(); refreshUi(); return }
+                  Thread {
+                      val found = mutableListOf<Status>()
+                      try {
+                          val dir = DocumentFile.fromTreeUri(this, Uri.parse(tree))
+                          dir?.listFiles()?.forEach { f ->
+                              val n = f.name ?: return@forEach
+                              val l = n.lowercase()
+                              val vid = l.endsWith(".mp4") || l.endsWith(".3gp") || l.endsWith(".mkv")
+                              val img = l.endsWith(".jpg") || l.endsWith(".jpeg") || l.endsWith(".png") ||
+                                  l.endsWith(".webp") || l.endsWith(".gif")
+                              if (f.isFile && (vid || img)) found.add(Status(f.uri, n, vid, f.lastModified()))
+                          }
+                      } catch (e: Exception) { }
+                      found.sortByDescending { it.time }
+                      runOnUiThread {
+                          items.clear(); items.addAll(found)
+                          adapter.notifyDataSetChanged()
+                          refreshUi()
+                      }
+                  }.start()
+              }
+
+              private fun refreshUi() {
+                  val hasTree = prefs().getString("tree", null) != null
+                  empty.visibility = if (items.isEmpty()) View.VISIBLE else View.GONE
+                  empty.text = if (!hasTree)
+                      "Tap Choose folder and pick WhatsApp. The folder is already open for you: just tap \"Use this folder\" and Allow. You only do this once."
+                  else
+                      "No statuses found. Open a few statuses in WhatsApp so they download, then come back. If this keeps happening, tap Choose folder again."
+                  saveAll.isEnabled = items.any { !Saver.isSaved(this, it.name) }
+              }
+          }
+
+          class Adapter(private val items: List<Status>, private val onClick: (Status) -> Unit) :
+              RecyclerView.Adapter<Adapter.VH>() {
+              class VH(v: View) : RecyclerView.ViewHolder(v) {
+                  val img: ImageView = v.findViewById(R.id.thumb)
+                  val tag: TextView = v.findViewById(R.id.tag)
+              }
+
+              override fun onCreateViewHolder(p: ViewGroup, t: Int): VH {
+                  val v = LayoutInflater.from(p.context).inflate(R.layout.item_status, p, false)
+                  v.layoutParams.height = (p.resources.displayMetrics.widthPixels / 3) * 16 / 9
+                  return VH(v)
+              }
+
+              override fun getItemCount() = items.size
+
+              override fun onBindViewHolder(h: VH, i: Int) {
+                  val s = items[i]
+                  Glide.with(h.img).load(s.uri).centerCrop().into(h.img)
+                  val saved = Saver.isSaved(h.itemView.context, s.name)
+                  h.tag.visibility = if (saved || s.isVideo) View.VISIBLE else View.GONE
+                  h.tag.text = if (saved) "Saved" else "Video"
+                  h.itemView.setOnClickListener { onClick(s) }
+              }
+          }
+          SK_EOF
+          mkdir -p app/src/main/java/app/statuskeep
+          cat > app/src/main/java/app/statuskeep/Saver.kt <<'SK_EOF'
+          package app.statuskeep
+
+          import android.content.ContentValues
+          import android.content.Context
+          import android.net.Uri
+          import android.os.Environment
+          import android.provider.MediaStore
+          import android.webkit.MimeTypeMap
+
+          data class Status(val uri: Uri, val name: String, val isVideo: Boolean, val time: Long)
+
+          object Saver {
+              private fun prefs(c: Context) = c.getSharedPreferences("sk", Context.MODE_PRIVATE)
+
+              fun isSaved(c: Context, name: String): Boolean =
+                  prefs(c).getStringSet("saved", emptySet())!!.contains(name)
+
+              private fun mark(c: Context, name: String) {
+                  val s = HashSet(prefs(c).getStringSet("saved", emptySet())!!)
+                  s.add(name)
+                  prefs(c).edit().putStringSet("saved", s).apply()
+              }
+
+              fun mime(name: String): String {
+                  val ext = name.substringAfterLast('.', "").lowercase()
+                  return MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)
+                      ?: if (ext == "mp4" || ext == "3gp") "video/mp4" else "image/jpeg"
+              }
+
+              /** Copies the status into Pictures/StatusKeep or Movies/StatusKeep. Needs no storage permission. */
+              fun save(c: Context, s: Status): Boolean {
+                  if (isSaved(c, s.name)) return true
+                  val r = c.contentResolver
+                  val values = ContentValues().apply {
+                      put(MediaStore.MediaColumns.DISPLAY_NAME, s.name)
+                      put(MediaStore.MediaColumns.MIME_TYPE, mime(s.name))
+                      put(
+                          MediaStore.MediaColumns.RELATIVE_PATH,
+                          (if (s.isVideo) Environment.DIRECTORY_MOVIES else Environment.DIRECTORY_PICTURES) + "/StatusKeep"
+                      )
+                      put(MediaStore.MediaColumns.IS_PENDING, 1)
+                  }
+                  val col = if (s.isVideo) MediaStore.Video.Media.EXTERNAL_CONTENT_URI
+                  else MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+                  val dst = r.insert(col, values) ?: return false
+                  return try {
+                      r.openInputStream(s.uri)!!.use { i -> r.openOutputStream(dst)!!.use { o -> i.copyTo(o) } }
+                      values.clear()
+                      values.put(MediaStore.MediaColumns.IS_PENDING, 0)
+                      r.update(dst, values, null, null)
+                      mark(c, s.name)
+                      true
+                  } catch (e: Exception) {
+                      r.delete(dst, null, null)
+                      false
+                  }
+              }
+          }
+          SK_EOF
+          mkdir -p app/src/main/java/app/statuskeep
+          cat > app/src/main/java/app/statuskeep/ViewerActivity.kt <<'SK_EOF'
+          package app.statuskeep
+
+          import android.content.Intent
+          import android.net.Uri
+          import android.os.Bundle
+          import android.view.View
+          import android.widget.Button
+          import android.widget.ImageView
+          import android.widget.MediaController
+          import android.widget.Toast
+          import android.widget.VideoView
+          import androidx.appcompat.app.AppCompatActivity
+          import com.bumptech.glide.Glide
+
+          class ViewerActivity : AppCompatActivity() {
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  setContentView(R.layout.activity_viewer)
+                  val uri = Uri.parse(intent.getStringExtra("uri"))
+                  val name = intent.getStringExtra("name") ?: "status"
+                  val video = intent.getBooleanExtra("video", false)
+                  val img = findViewById<ImageView>(R.id.img)
+                  val vid = findViewById<VideoView>(R.id.vid)
+                  if (video) {
+                      img.visibility = View.GONE
+                      val mc = MediaController(this)
+                      mc.setAnchorView(vid)
+                      vid.setMediaController(mc)
+                      vid.setVideoURI(uri)
+                      vid.setOnPreparedListener { it.isLooping = true; vid.start() }
+                  } else {
+                      vid.visibility = View.GONE
+                      Glide.with(this).load(uri).into(img)
+                  }
+                  val save = findViewById<Button>(R.id.save)
+                  fun refresh() {
+                      val done = Saver.isSaved(this, name)
+                      save.text = if (done) "Saved" else "Save"
+                      save.isEnabled = !done
+                  }
+                  refresh()
+                  save.setOnClickListener {
+                      Thread {
+                          val ok = Saver.save(this, Status(uri, name, video, 0))
+                          runOnUiThread {
+                              Toast.makeText(this, if (ok) "Saved to gallery (StatusKeep)" else "Couldn't save", Toast.LENGTH_SHORT).show()
+                              refresh()
+                          }
+                      }.start()
+                  }
+                  findViewById<Button>(R.id.share).setOnClickListener {
+                      try {
+                          val send = Intent(Intent.ACTION_SEND).apply {
+                              type = Saver.mime(name)
+                              putExtra(Intent.EXTRA_STREAM, uri)
+                              addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                          }
+                          startActivity(Intent.createChooser(send, "Share"))
+                      } catch (e: Exception) {
+                          Toast.makeText(this, "Couldn't share. Save it, then share from your gallery.", Toast.LENGTH_LONG).show()
+                      }
+                  }
+              }
+          }
+          SK_EOF
+          mkdir -p app/src/main/res/drawable
+          cat > app/src/main/res/drawable/ic_fg.xml <<'SK_EOF'
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
+              <path android:fillColor="#FFFFFF" android:pathData="M50,28 h8 v22 h12 L54,72 L38,50 h12 z M38,78 h32 v5 h-32 z" />
+          </vector>
+          SK_EOF
+          mkdir -p app/src/main/res/layout
+          cat > app/src/main/res/layout/activity_main.xml <<'SK_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+              android:layout_width="match_parent" android:layout_height="match_parent"
+              android:orientation="vertical" android:fitsSystemWindows="true">
+              <TextView
+                  android:layout_width="match_parent" android:layout_height="wrap_content"
+                  android:text="StatusKeep" android:textSize="26sp" android:textStyle="bold"
+                  android:padding="16dp" />
+              <LinearLayout
+                  android:layout_width="match_parent" android:layout_height="wrap_content"
+                  android:orientation="horizontal" android:paddingHorizontal="12dp">
+                  <Button android:id="@+id/choose" style="@style/Widget.AppCompat.Button.Colored"
+                      android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1"
+                      android:text="Choose folder" />
+                  <Button android:id="@+id/saveall" style="@style/Widget.AppCompat.Button.Colored"
+                      android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1"
+                      android:text="Save all" />
+              </LinearLayout>
+              <FrameLayout android:layout_width="match_parent" android:layout_height="0dp" android:layout_weight="1">
+                  <androidx.recyclerview.widget.RecyclerView android:id="@+id/list"
+                      android:layout_width="match_parent" android:layout_height="match_parent" />
+                  <TextView android:id="@+id/empty"
+                      android:layout_width="match_parent" android:layout_height="wrap_content"
+                      android:layout_gravity="center" android:gravity="center" android:padding="28dp"
+                      android:textSize="15sp" android:visibility="gone" />
+              </FrameLayout>
+          </LinearLayout>
+          SK_EOF
+          mkdir -p app/src/main/res/layout
+          cat > app/src/main/res/layout/activity_viewer.xml <<'SK_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+              android:layout_width="match_parent" android:layout_height="match_parent" android:background="#000000">
+              <ImageView android:id="@+id/img" android:layout_width="match_parent" android:layout_height="match_parent"
+                  android:scaleType="fitCenter" />
+              <VideoView android:id="@+id/vid" android:layout_width="match_parent" android:layout_height="match_parent"
+                  android:layout_gravity="center" />
+              <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content"
+                  android:layout_gravity="bottom" android:orientation="horizontal" android:padding="12dp">
+                  <Button android:id="@+id/save" style="@style/Widget.AppCompat.Button.Colored"
+                      android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:text="Save" />
+                  <Button android:id="@+id/share" style="@style/Widget.AppCompat.Button.Colored"
+                      android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:text="Share" />
+              </LinearLayout>
+          </FrameLayout>
+          SK_EOF
+          mkdir -p app/src/main/res/layout
+          cat > app/src/main/res/layout/item_status.xml <<'SK_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+              android:layout_width="match_parent" android:layout_height="wrap_content" android:padding="2dp">
+              <ImageView android:id="@+id/thumb" android:layout_width="match_parent" android:layout_height="match_parent"
+                  android:scaleType="centerCrop" android:background="#22000000" />
+              <TextView android:id="@+id/tag" android:layout_width="wrap_content" android:layout_height="wrap_content"
+                  android:layout_gravity="bottom|start" android:layout_margin="6dp"
+                  android:background="#99000000" android:textColor="#FFFFFF" android:textSize="11sp"
+                  android:paddingHorizontal="7dp" android:paddingVertical="2dp" />
+          </FrameLayout>
+          SK_EOF
+          mkdir -p app/src/main/res/mipmap-anydpi
+          cat > app/src/main/res/mipmap-anydpi/ic_launcher.xml <<'SK_EOF'
+          <adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+              <background android:drawable="@color/ic_bg" />
+              <foreground android:drawable="@drawable/ic_fg" />
+          </adaptive-icon>
+          SK_EOF
+          mkdir -p app/src/main/res/values
+          cat > app/src/main/res/values/colors.xml <<'SK_EOF'
+          <resources>
+              <color name="ic_bg">#0F766E</color>
+          </resources>
+          SK_EOF
+          mkdir -p app/src/main/res/values
+          cat > app/src/main/res/values/themes.xml <<'SK_EOF'
+          <resources>
+              <style name="Theme.StatusKeep" parent="Theme.AppCompat.DayNight.NoActionBar">
+                  <item name="colorPrimary">#0F766E</item>
+                  <item name="colorPrimaryDark">#0F766E</item>
+                  <item name="colorAccent">#0F766E</item>
+              </style>
+          </resources>
+          SK_EOF
+          cat > build.gradle.kts <<'SK_EOF'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          SK_EOF
+          cat > gradle.properties <<'SK_EOF'
+          org.gradle.jvmargs=-Xmx2g
+          android.useAndroidX=true
+          kotlin.code.style=official
+          SK_EOF
+          cat > settings.gradle.kts <<'SK_EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories { google(); mavenCentral() }
+          }
+          rootProject.name = "StatusKeep"
+          include(":app")
+          SK_EOF
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.7
+      - run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: StatusKeep-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
