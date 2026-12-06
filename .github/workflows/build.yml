@@ -23,8 +23,16 @@ jobs:
                   applicationId = "app.statuskeep"
                   minSdk = 29
                   targetSdk = 34
-                  versionCode = 1
-                  versionName = "1.0"
+                  versionCode = 2
+                  versionName = "2.0"
+              }
+              signingConfigs {
+                  getByName("debug") {
+                      storeFile = file("debug.keystore")
+                      storePassword = "android"
+                      keyAlias = "androiddebugkey"
+                      keyPassword = "android"
+                  }
               }
               compileOptions {
                   sourceCompatibility = JavaVersion.VERSION_17
@@ -38,6 +46,8 @@ jobs:
               implementation("androidx.recyclerview:recyclerview:1.3.2")
               implementation("androidx.documentfile:documentfile:1.0.1")
               implementation("com.github.bumptech.glide:glide:4.16.0")
+              implementation("androidx.work:work-runtime-ktx:2.9.0")
+              implementation("androidx.swiperefreshlayout:swiperefreshlayout:1.1.0")
           }
           SK_EOF
           mkdir -p app/src/main
@@ -64,42 +74,58 @@ jobs:
           cat > app/src/main/java/app/statuskeep/MainActivity.kt <<'SK_EOF'
           package app.statuskeep
 
-          import android.content.Context
           import android.content.Intent
+          import android.graphics.Paint
           import android.net.Uri
           import android.os.Build
+          import android.os.Bundle
           import android.provider.DocumentsContract
           import android.view.LayoutInflater
           import android.view.View
           import android.view.ViewGroup
           import android.widget.Button
           import android.widget.ImageView
+          import android.widget.LinearLayout
           import android.widget.TextView
           import android.widget.Toast
-          import android.os.Bundle
+          import androidx.activity.OnBackPressedCallback
           import androidx.activity.result.contract.ActivityResultContracts
           import androidx.appcompat.app.AlertDialog
           import androidx.appcompat.app.AppCompatActivity
-          import androidx.documentfile.provider.DocumentFile
+          import androidx.appcompat.widget.SwitchCompat
           import androidx.recyclerview.widget.GridLayoutManager
           import androidx.recyclerview.widget.RecyclerView
+          import androidx.swiperefreshlayout.widget.SwipeRefreshLayout
+          import androidx.work.ExistingPeriodicWorkPolicy
+          import androidx.work.PeriodicWorkRequestBuilder
+          import androidx.work.WorkManager
           import com.bumptech.glide.Glide
+          import java.util.concurrent.TimeUnit
 
           class MainActivity : AppCompatActivity() {
-              private val items = mutableListOf<Status>()
+              private var statuses: List<Status> = emptyList()
+              private var gallery: List<Status> = emptyList()
+              private var shown: List<Status> = emptyList()
+              private var tab = 0
+              private val selected = LinkedHashSet<String>()
+              private var pendingKey = "tree_wa"
               private lateinit var adapter: Adapter
+              private lateinit var tabs: List<TextView>
+              private lateinit var info: TextView
               private lateinit var empty: TextView
               private lateinit var saveAll: Button
+              private lateinit var refresh: SwipeRefreshLayout
+              private lateinit var selBar: LinearLayout
+              private lateinit var selCount: TextView
+              private lateinit var selAction: Button
 
               private val pickTree = registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
                   if (uri != null) {
                       contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                      prefs().edit().putString("tree", uri.toString()).apply()
+                      Saver.prefs(this).edit().putString(pendingKey, uri.toString()).apply()
                       load()
                   }
               }
-
-              private fun prefs() = getSharedPreferences("sk", Context.MODE_PRIVATE)
 
               private fun initialUri(business: Boolean): Uri {
                   val path = if (Build.VERSION.SDK_INT >= 30) {
@@ -114,37 +140,63 @@ jobs:
               override fun onCreate(savedInstanceState: Bundle?) {
                   super.onCreate(savedInstanceState)
                   setContentView(R.layout.activity_main)
+                  info = findViewById(R.id.info)
                   empty = findViewById(R.id.empty)
                   saveAll = findViewById(R.id.saveall)
-                  adapter = Adapter(items) { s ->
-                      startActivity(
-                          Intent(this, ViewerActivity::class.java)
-                              .putExtra("uri", s.uri.toString()).putExtra("name", s.name).putExtra("video", s.isVideo)
-                      )
-                  }
+                  refresh = findViewById(R.id.refresh)
+                  selBar = findViewById(R.id.selbar)
+                  selCount = findViewById(R.id.selcount)
+                  selAction = findViewById(R.id.selaction)
+                  tabs = listOf(R.id.tab_all, R.id.tab_photos, R.id.tab_videos, R.id.tab_saved).map { findViewById<TextView>(it) }
+                  tabs.forEachIndexed { i, t -> t.setOnClickListener { tab = i; selected.clear(); applyFilter() } }
+
+                  adapter = Adapter(selected, { i -> if (selected.isNotEmpty()) toggle(i) else open(i) }, { i -> toggle(i) })
                   findViewById<RecyclerView>(R.id.list).apply {
                       layoutManager = GridLayoutManager(this@MainActivity, 3)
                       adapter = this@MainActivity.adapter
                   }
+                  refresh.setOnRefreshListener { load() }
+
                   findViewById<Button>(R.id.choose).setOnClickListener {
                       AlertDialog.Builder(this)
-                          .setTitle("Which app?")
+                          .setTitle("Connect which app?")
                           .setItems(arrayOf("WhatsApp", "WhatsApp Business")) { _, which ->
+                              pendingKey = if (which == 1) "tree_biz" else "tree_wa"
                               Toast.makeText(this, "Tap \"Use this folder\", then Allow", Toast.LENGTH_LONG).show()
                               pickTree.launch(initialUri(which == 1))
                           }.show()
                   }
                   saveAll.setOnClickListener {
-                      val todo = items.filter { !Saver.isSaved(this, it.name) }
+                      val todo = statuses.filter { !Saver.isSaved(this, it.name) }
                       Thread {
                           val ok = todo.count { Saver.save(this, it) }
                           runOnUiThread {
-                              Toast.makeText(this, "$ok saved to Pictures/Movies › StatusKeep", Toast.LENGTH_LONG).show()
-                              adapter.notifyDataSetChanged()
-                              refreshUi()
+                              Toast.makeText(this, "$ok saved", Toast.LENGTH_SHORT).show()
+                              load()
                           }
                       }.start()
                   }
+
+                  val auto = findViewById<SwitchCompat>(R.id.auto)
+                  auto.isChecked = Saver.prefs(this).getBoolean("auto", false)
+                  auto.setOnCheckedChangeListener { _, on ->
+                      Saver.prefs(this).edit().putBoolean("auto", on).apply()
+                      schedule(on)
+                      if (on) {
+                          Toast.makeText(this, "Auto-save on. New statuses are saved in the background.", Toast.LENGTH_LONG).show()
+                          load()
+                      }
+                  }
+                  if (auto.isChecked) schedule(true)
+
+                  findViewById<Button>(R.id.selcancel).setOnClickListener { clearSelection() }
+                  selAction.setOnClickListener { runSelection() }
+                  onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
+                      override fun handleOnBackPressed() {
+                          if (selected.isNotEmpty()) clearSelection()
+                          else { isEnabled = false; onBackPressedDispatcher.onBackPressed() }
+                      }
+                  })
               }
 
               override fun onResume() {
@@ -152,47 +204,121 @@ jobs:
                   load()
               }
 
+              private fun schedule(on: Boolean) {
+                  val wm = WorkManager.getInstance(this)
+                  if (on) wm.enqueueUniquePeriodicWork(
+                      "auto", ExistingPeriodicWorkPolicy.KEEP,
+                      PeriodicWorkRequestBuilder<AutoSaveWorker>(15, TimeUnit.MINUTES).build()
+                  ) else wm.cancelUniqueWork("auto")
+              }
+
               private fun load() {
-                  val tree = prefs().getString("tree", null)
-                  if (tree == null) { items.clear(); adapter.notifyDataSetChanged(); refreshUi(); return }
                   Thread {
-                      val found = mutableListOf<Status>()
-                      try {
-                          val dir = DocumentFile.fromTreeUri(this, Uri.parse(tree))
-                          dir?.listFiles()?.forEach { f ->
-                              val n = f.name ?: return@forEach
-                              val l = n.lowercase()
-                              val vid = l.endsWith(".mp4") || l.endsWith(".3gp") || l.endsWith(".mkv")
-                              val img = l.endsWith(".jpg") || l.endsWith(".jpeg") || l.endsWith(".png") ||
-                                  l.endsWith(".webp") || l.endsWith(".gif")
-                              if (f.isFile && (vid || img)) found.add(Status(f.uri, n, vid, f.lastModified()))
-                          }
-                      } catch (e: Exception) { }
-                      found.sortByDescending { it.time }
+                      val st = Saver.scan(this)
+                      var gal = Saver.sync(this)
+                      if (Saver.prefs(this).getBoolean("auto", false)) {
+                          var n = 0
+                          st.filter { !Saver.isSaved(this, it.name) }.forEach { if (Saver.save(this, it)) n++ }
+                          if (n > 0) gal = Saver.sync(this)
+                      }
                       runOnUiThread {
-                          items.clear(); items.addAll(found)
-                          adapter.notifyDataSetChanged()
-                          refreshUi()
+                          statuses = st
+                          gallery = gal
+                          refresh.isRefreshing = false
+                          selected.clear()
+                          applyFilter()
                       }
                   }.start()
               }
 
-              private fun refreshUi() {
-                  val hasTree = prefs().getString("tree", null) != null
-                  empty.visibility = if (items.isEmpty()) View.VISIBLE else View.GONE
-                  empty.text = if (!hasTree)
-                      "Tap Choose folder and pick WhatsApp. The folder is already open for you: just tap \"Use this folder\" and Allow. You only do this once."
-                  else
-                      "No statuses found. Open a few statuses in WhatsApp so they download, then come back. If this keeps happening, tap Choose folder again."
-                  saveAll.isEnabled = items.any { !Saver.isSaved(this, it.name) }
+              private fun applyFilter() {
+                  shown = when (tab) {
+                      1 -> statuses.filter { !it.isVideo }
+                      2 -> statuses.filter { it.isVideo }
+                      3 -> gallery
+                      else -> statuses
+                  }
+                  adapter.list = shown
+                  adapter.galleryMode = tab == 3
+                  adapter.notifyDataSetChanged()
+                  tabs.forEachIndexed { i, t ->
+                      t.alpha = if (i == tab) 1f else 0.5f
+                      t.paintFlags = if (i == tab) t.paintFlags or Paint.UNDERLINE_TEXT_FLAG
+                      else t.paintFlags and Paint.UNDERLINE_TEXT_FLAG.inv()
+                  }
+                  info.text = "${statuses.size} statuses  |  ${gallery.size} saved"
+                  val hasFolder = listOf("tree", "tree_wa", "tree_biz").any { Saver.prefs(this).getString(it, null) != null }
+                  empty.text = when {
+                      tab == 3 -> "Nothing saved yet. Open a status and tap Save, or turn on Auto-save."
+                      !hasFolder -> "Tap Choose folder, pick WhatsApp, then tap \"Use this folder\" and Allow. You only do this once."
+                      else -> "No statuses found. View a few statuses in WhatsApp so they download, then pull down to refresh."
+                  }
+                  empty.visibility = if (shown.isEmpty()) View.VISIBLE else View.GONE
+                  saveAll.isEnabled = statuses.any { !Saver.isSaved(this, it.name) }
+                  updateSelBar()
+              }
+
+              private fun updateSelBar() {
+                  selBar.visibility = if (selected.isEmpty()) View.GONE else View.VISIBLE
+                  selCount.text = "${selected.size} selected"
+                  selAction.text = if (tab == 3) "Delete" else "Save"
+              }
+
+              private fun clearSelection() {
+                  selected.clear()
+                  adapter.notifyDataSetChanged()
+                  updateSelBar()
+              }
+
+              private fun toggle(i: Int) {
+                  val k = shown[i].uri.toString()
+                  if (!selected.add(k)) selected.remove(k)
+                  adapter.notifyItemChanged(i)
+                  updateSelBar()
+              }
+
+              private fun open(i: Int) {
+                  Holder.list = shown
+                  startActivity(Intent(this, ViewerActivity::class.java).putExtra("index", i).putExtra("gallery", tab == 3))
+              }
+
+              private fun runSelection() {
+                  val picks = shown.filter { selected.contains(it.uri.toString()) }
+                  if (picks.isEmpty()) return
+                  if (tab == 3) {
+                      AlertDialog.Builder(this)
+                          .setMessage("Delete ${picks.size} saved item(s) from your phone?")
+                          .setPositiveButton("Delete") { _, _ ->
+                              Thread {
+                                  picks.forEach { Saver.delete(this, it) }
+                                  runOnUiThread { load() }
+                              }.start()
+                          }
+                          .setNegativeButton("Cancel", null).show()
+                  } else {
+                      Thread {
+                          val n = picks.count { Saver.save(this, it) }
+                          runOnUiThread {
+                              Toast.makeText(this, "$n saved", Toast.LENGTH_SHORT).show()
+                              load()
+                          }
+                      }.start()
+                  }
               }
           }
 
-          class Adapter(private val items: List<Status>, private val onClick: (Status) -> Unit) :
-              RecyclerView.Adapter<Adapter.VH>() {
+          class Adapter(
+              private val selected: Set<String>,
+              private val onClick: (Int) -> Unit,
+              private val onLong: (Int) -> Unit
+          ) : RecyclerView.Adapter<Adapter.VH>() {
+              var list: List<Status> = emptyList()
+              var galleryMode = false
+
               class VH(v: View) : RecyclerView.ViewHolder(v) {
                   val img: ImageView = v.findViewById(R.id.thumb)
                   val tag: TextView = v.findViewById(R.id.tag)
+                  val check: TextView = v.findViewById(R.id.check)
               }
 
               override fun onCreateViewHolder(p: ViewGroup, t: Int): VH {
@@ -201,15 +327,19 @@ jobs:
                   return VH(v)
               }
 
-              override fun getItemCount() = items.size
+              override fun getItemCount() = list.size
 
               override fun onBindViewHolder(h: VH, i: Int) {
-                  val s = items[i]
+                  val s = list[i]
                   Glide.with(h.img).load(s.uri).centerCrop().into(h.img)
-                  val saved = Saver.isSaved(h.itemView.context, s.name)
+                  val saved = !galleryMode && Saver.isSaved(h.itemView.context, s.name)
                   h.tag.visibility = if (saved || s.isVideo) View.VISIBLE else View.GONE
-                  h.tag.text = if (saved) "Saved" else "Video"
-                  h.itemView.setOnClickListener { onClick(s) }
+                  h.tag.text = if (saved && s.isVideo) "Video | Saved" else if (saved) "Saved" else "Video"
+                  val on = selected.contains(s.uri.toString())
+                  h.check.visibility = if (on) View.VISIBLE else View.GONE
+                  h.img.alpha = if (on) 0.5f else 1f
+                  h.itemView.setOnClickListener { val p = h.bindingAdapterPosition; if (p != RecyclerView.NO_POSITION) onClick(p) }
+                  h.itemView.setOnLongClickListener { val p = h.bindingAdapterPosition; if (p != RecyclerView.NO_POSITION) onLong(p); true }
               }
           }
           SK_EOF
@@ -217,17 +347,24 @@ jobs:
           cat > app/src/main/java/app/statuskeep/Saver.kt <<'SK_EOF'
           package app.statuskeep
 
+          import android.content.ContentUris
           import android.content.ContentValues
           import android.content.Context
+          import android.content.SharedPreferences
           import android.net.Uri
           import android.os.Environment
           import android.provider.MediaStore
           import android.webkit.MimeTypeMap
+          import androidx.documentfile.provider.DocumentFile
+          import androidx.work.Worker
+          import androidx.work.WorkerParameters
 
           data class Status(val uri: Uri, val name: String, val isVideo: Boolean, val time: Long)
 
+          object Holder { var list: List<Status> = emptyList() }
+
           object Saver {
-              private fun prefs(c: Context) = c.getSharedPreferences("sk", Context.MODE_PRIVATE)
+              fun prefs(c: Context): SharedPreferences = c.getSharedPreferences("sk", Context.MODE_PRIVATE)
 
               fun isSaved(c: Context, name: String): Boolean =
                   prefs(c).getStringSet("saved", emptySet())!!.contains(name)
@@ -238,13 +375,19 @@ jobs:
                   prefs(c).edit().putStringSet("saved", s).apply()
               }
 
+              private fun unmark(c: Context, name: String) {
+                  val s = HashSet(prefs(c).getStringSet("saved", emptySet())!!)
+                  s.remove(name)
+                  prefs(c).edit().putStringSet("saved", s).apply()
+              }
+
               fun mime(name: String): String {
                   val ext = name.substringAfterLast('.', "").lowercase()
                   return MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)
                       ?: if (ext == "mp4" || ext == "3gp") "video/mp4" else "image/jpeg"
               }
 
-              /** Copies the status into Pictures/StatusKeep or Movies/StatusKeep. Needs no storage permission. */
+              /** Copies a status into Pictures/StatusKeep or Movies/StatusKeep. Needs no storage permission. */
               fun save(c: Context, s: Status): Boolean {
                   if (isSaved(c, s.name)) return true
                   val r = c.contentResolver
@@ -272,6 +415,65 @@ jobs:
                       false
                   }
               }
+
+              /** Lists everything saved by this app and refreshes the "saved" names to match. */
+              fun sync(c: Context): List<Status> {
+                  val out = mutableListOf<Status>()
+                  val base = MediaStore.Files.getContentUri("external")
+                  val proj = arrayOf(
+                      MediaStore.MediaColumns._ID, MediaStore.MediaColumns.DISPLAY_NAME,
+                      MediaStore.MediaColumns.DATE_ADDED, MediaStore.Files.FileColumns.MEDIA_TYPE
+                  )
+                  try {
+                      c.contentResolver.query(
+                          base, proj, MediaStore.MediaColumns.RELATIVE_PATH + " LIKE ?", arrayOf("%/StatusKeep/%"),
+                          MediaStore.MediaColumns.DATE_ADDED + " DESC"
+                      )?.use { cur ->
+                          while (cur.moveToNext()) {
+                              val name = cur.getString(1) ?: continue
+                              val vid = cur.getInt(3) == MediaStore.Files.FileColumns.MEDIA_TYPE_VIDEO
+                              out.add(Status(ContentUris.withAppendedId(base, cur.getLong(0)), name, vid, cur.getLong(2) * 1000))
+                          }
+                      }
+                      prefs(c).edit().putStringSet("saved", out.map { it.name }.toSet()).apply()
+                  } catch (e: Exception) { }
+                  return out
+              }
+
+              fun delete(c: Context, s: Status): Boolean {
+                  val ok = try { c.contentResolver.delete(s.uri, null, null) > 0 } catch (e: Exception) { false }
+                  if (ok) unmark(c, s.name)
+                  return ok
+              }
+
+              /** Reads the WhatsApp / WhatsApp Business status folders the user connected. */
+              fun scan(c: Context): List<Status> {
+                  val out = mutableListOf<Status>()
+                  for (key in listOf("tree", "tree_wa", "tree_biz")) {
+                      val s = prefs(c).getString(key, null) ?: continue
+                      try {
+                          DocumentFile.fromTreeUri(c, Uri.parse(s))?.listFiles()?.forEach { f ->
+                              val n = f.name ?: return@forEach
+                              val l = n.lowercase()
+                              val vid = l.endsWith(".mp4") || l.endsWith(".3gp") || l.endsWith(".mkv")
+                              val img = l.endsWith(".jpg") || l.endsWith(".jpeg") || l.endsWith(".png") ||
+                                  l.endsWith(".webp") || l.endsWith(".gif")
+                              if (f.isFile && (vid || img)) out.add(Status(f.uri, n, vid, f.lastModified()))
+                          }
+                      } catch (e: Exception) { }
+                  }
+                  return out.sortedByDescending { it.time }
+              }
+          }
+
+          class AutoSaveWorker(c: Context, p: WorkerParameters) : Worker(c, p) {
+              override fun doWork(): Result {
+                  val c = applicationContext
+                  if (!Saver.prefs(c).getBoolean("auto", false)) return Result.success()
+                  Saver.sync(c)
+                  Saver.scan(c).filter { !Saver.isSaved(c, it.name) }.forEach { Saver.save(c, it) }
+                  return Result.success()
+              }
           }
           SK_EOF
           mkdir -p app/src/main/java/app/statuskeep
@@ -279,65 +481,138 @@ jobs:
           package app.statuskeep
 
           import android.content.Intent
-          import android.net.Uri
           import android.os.Bundle
+          import android.view.GestureDetector
+          import android.view.MotionEvent
           import android.view.View
           import android.widget.Button
           import android.widget.ImageView
           import android.widget.MediaController
+          import android.widget.TextView
           import android.widget.Toast
           import android.widget.VideoView
+          import androidx.appcompat.app.AlertDialog
           import androidx.appcompat.app.AppCompatActivity
           import com.bumptech.glide.Glide
 
           class ViewerActivity : AppCompatActivity() {
+              private lateinit var list: MutableList<Status>
+              private var i = 0
+              private var gallery = false
+              private lateinit var img: ImageView
+              private lateinit var vid: VideoView
+              private lateinit var count: TextView
+              private lateinit var save: Button
+              private lateinit var del: Button
+              private lateinit var gd: GestureDetector
+
               override fun onCreate(savedInstanceState: Bundle?) {
                   super.onCreate(savedInstanceState)
                   setContentView(R.layout.activity_viewer)
-                  val uri = Uri.parse(intent.getStringExtra("uri"))
-                  val name = intent.getStringExtra("name") ?: "status"
-                  val video = intent.getBooleanExtra("video", false)
-                  val img = findViewById<ImageView>(R.id.img)
-                  val vid = findViewById<VideoView>(R.id.vid)
-                  if (video) {
-                      img.visibility = View.GONE
-                      val mc = MediaController(this)
-                      mc.setAnchorView(vid)
-                      vid.setMediaController(mc)
-                      vid.setVideoURI(uri)
-                      vid.setOnPreparedListener { it.isLooping = true; vid.start() }
-                  } else {
-                      vid.visibility = View.GONE
-                      Glide.with(this).load(uri).into(img)
-                  }
-                  val save = findViewById<Button>(R.id.save)
-                  fun refresh() {
-                      val done = Saver.isSaved(this, name)
-                      save.text = if (done) "Saved" else "Save"
-                      save.isEnabled = !done
-                  }
-                  refresh()
+                  list = Holder.list.toMutableList()
+                  if (list.isEmpty()) { finish(); return }
+                  i = intent.getIntExtra("index", 0).coerceIn(0, list.size - 1)
+                  gallery = intent.getBooleanExtra("gallery", false)
+                  img = findViewById(R.id.img)
+                  vid = findViewById(R.id.vid)
+                  count = findViewById(R.id.count)
+                  save = findViewById(R.id.save)
+                  del = findViewById(R.id.del)
+                  val mc = MediaController(this)
+                  mc.setAnchorView(vid)
+                  vid.setMediaController(mc)
+                  vid.setOnPreparedListener { it.isLooping = true; vid.start() }
+                  gd = GestureDetector(this, object : GestureDetector.SimpleOnGestureListener() {
+                      override fun onFling(e1: MotionEvent?, e2: MotionEvent, vx: Float, vy: Float): Boolean {
+                          if (Math.abs(vx) > Math.abs(vy) && Math.abs(vx) > 900) { go(if (vx < 0) 1 else -1); return true }
+                          return false
+                      }
+                  })
                   save.setOnClickListener {
+                      val s = list[i]
                       Thread {
-                          val ok = Saver.save(this, Status(uri, name, video, 0))
+                          val ok = Saver.save(this, s)
                           runOnUiThread {
-                              Toast.makeText(this, if (ok) "Saved to gallery (StatusKeep)" else "Couldn't save", Toast.LENGTH_SHORT).show()
-                              refresh()
+                              Toast.makeText(this, if (ok) "Saved to gallery" else "Couldn't save", Toast.LENGTH_SHORT).show()
+                              buttons()
                           }
                       }.start()
                   }
-                  findViewById<Button>(R.id.share).setOnClickListener {
-                      try {
-                          val send = Intent(Intent.ACTION_SEND).apply {
-                              type = Saver.mime(name)
-                              putExtra(Intent.EXTRA_STREAM, uri)
-                              addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                  del.setOnClickListener {
+                      AlertDialog.Builder(this)
+                          .setMessage("Delete this saved item from your phone?")
+                          .setPositiveButton("Delete") { _, _ ->
+                              val s = list[i]
+                              Thread {
+                                  val ok = Saver.delete(this, s)
+                                  runOnUiThread {
+                                      if (!ok) { Toast.makeText(this, "Couldn't delete", Toast.LENGTH_SHORT).show(); return@runOnUiThread }
+                                      list.removeAt(i)
+                                      Holder.list = list.toList()
+                                      if (list.isEmpty()) finish() else { i = minOf(i, list.size - 1); render() }
+                                  }
+                              }.start()
                           }
-                          startActivity(Intent.createChooser(send, "Share"))
-                      } catch (e: Exception) {
-                          Toast.makeText(this, "Couldn't share. Save it, then share from your gallery.", Toast.LENGTH_LONG).show()
+                          .setNegativeButton("Cancel", null).show()
+                  }
+                  findViewById<Button>(R.id.share).setOnClickListener {
+                      try { send(null) } catch (e: Exception) {
+                          Toast.makeText(this, "Couldn't share. Save it, then share from the Saved tab.", Toast.LENGTH_LONG).show()
                       }
                   }
+                  findViewById<Button>(R.id.repost).setOnClickListener {
+                      for (p in listOf("com.whatsapp", "com.whatsapp.w4b")) {
+                          try { send(p); return@setOnClickListener } catch (e: Exception) { }
+                      }
+                      Toast.makeText(this, "Couldn't open WhatsApp. Save it, then post from your gallery.", Toast.LENGTH_LONG).show()
+                  }
+                  render()
+              }
+
+              override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+                  gd.onTouchEvent(ev)
+                  return super.dispatchTouchEvent(ev)
+              }
+
+              private fun go(d: Int) {
+                  val n = i + d
+                  if (n in list.indices) { i = n; render() }
+              }
+
+              private fun render() {
+                  val s = list[i]
+                  count.text = "${i + 1} / ${list.size}"
+                  vid.stopPlayback()
+                  if (s.isVideo) {
+                      img.visibility = View.GONE
+                      vid.visibility = View.VISIBLE
+                      vid.setVideoURI(s.uri)
+                  } else {
+                      vid.visibility = View.GONE
+                      img.visibility = View.VISIBLE
+                      Glide.with(this).load(s.uri).into(img)
+                  }
+                  buttons()
+              }
+
+              private fun buttons() {
+                  val s = list[i]
+                  save.visibility = if (gallery) View.GONE else View.VISIBLE
+                  del.visibility = if (gallery) View.VISIBLE else View.GONE
+                  val done = Saver.isSaved(this, s.name)
+                  save.text = if (done) "Saved" else "Save"
+                  save.isEnabled = !done
+              }
+
+              private fun send(pkg: String?) {
+                  val s = list[i]
+                  val out = Intent(Intent.ACTION_SEND).apply {
+                      type = Saver.mime(s.name)
+                      putExtra(Intent.EXTRA_STREAM, s.uri)
+                      addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                      if (pkg != null) setPackage(pkg)
+                  }
+                  startActivity(if (pkg == null) Intent.createChooser(out, "Share") else out)
               }
           }
           SK_EOF
@@ -354,28 +629,51 @@ jobs:
           <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
               android:layout_width="match_parent" android:layout_height="match_parent"
               android:orientation="vertical" android:fitsSystemWindows="true">
-              <TextView
-                  android:layout_width="match_parent" android:layout_height="wrap_content"
+              <TextView android:layout_width="match_parent" android:layout_height="wrap_content"
                   android:text="StatusKeep" android:textSize="26sp" android:textStyle="bold"
-                  android:padding="16dp" />
-              <LinearLayout
-                  android:layout_width="match_parent" android:layout_height="wrap_content"
+                  android:paddingHorizontal="16dp" android:paddingTop="14dp" />
+              <TextView android:id="@+id/info" android:layout_width="match_parent" android:layout_height="wrap_content"
+                  android:textSize="13sp" android:alpha="0.6" android:paddingHorizontal="16dp" android:paddingBottom="8dp" />
+              <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="horizontal">
+                  <TextView android:id="@+id/tab_all" android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1"
+                      android:gravity="center" android:padding="12dp" android:textSize="15sp" android:textStyle="bold" android:text="All" />
+                  <TextView android:id="@+id/tab_photos" android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1"
+                      android:gravity="center" android:padding="12dp" android:textSize="15sp" android:textStyle="bold" android:text="Photos" />
+                  <TextView android:id="@+id/tab_videos" android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1"
+                      android:gravity="center" android:padding="12dp" android:textSize="15sp" android:textStyle="bold" android:text="Videos" />
+                  <TextView android:id="@+id/tab_saved" android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1"
+                      android:gravity="center" android:padding="12dp" android:textSize="15sp" android:textStyle="bold" android:text="Saved" />
+              </LinearLayout>
+              <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content"
                   android:orientation="horizontal" android:paddingHorizontal="12dp">
                   <Button android:id="@+id/choose" style="@style/Widget.AppCompat.Button.Colored"
-                      android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1"
-                      android:text="Choose folder" />
+                      android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:text="Choose folder" />
                   <Button android:id="@+id/saveall" style="@style/Widget.AppCompat.Button.Colored"
-                      android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1"
-                      android:text="Save all" />
+                      android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:text="Save all" />
               </LinearLayout>
+              <androidx.appcompat.widget.SwitchCompat android:id="@+id/auto"
+                  android:layout_width="match_parent" android:layout_height="wrap_content"
+                  android:text="Auto-save new statuses" android:paddingHorizontal="16dp" android:paddingVertical="8dp" />
               <FrameLayout android:layout_width="match_parent" android:layout_height="0dp" android:layout_weight="1">
-                  <androidx.recyclerview.widget.RecyclerView android:id="@+id/list"
-                      android:layout_width="match_parent" android:layout_height="match_parent" />
-                  <TextView android:id="@+id/empty"
-                      android:layout_width="match_parent" android:layout_height="wrap_content"
+                  <androidx.swiperefreshlayout.widget.SwipeRefreshLayout android:id="@+id/refresh"
+                      android:layout_width="match_parent" android:layout_height="match_parent">
+                      <androidx.recyclerview.widget.RecyclerView android:id="@+id/list"
+                          android:layout_width="match_parent" android:layout_height="match_parent" />
+                  </androidx.swiperefreshlayout.widget.SwipeRefreshLayout>
+                  <TextView android:id="@+id/empty" android:layout_width="match_parent" android:layout_height="wrap_content"
                       android:layout_gravity="center" android:gravity="center" android:padding="28dp"
                       android:textSize="15sp" android:visibility="gone" />
               </FrameLayout>
+              <LinearLayout android:id="@+id/selbar" android:layout_width="match_parent" android:layout_height="wrap_content"
+                  android:orientation="horizontal" android:gravity="center_vertical" android:padding="8dp"
+                  android:background="#0F766E" android:visibility="gone">
+                  <TextView android:id="@+id/selcount" android:layout_width="0dp" android:layout_height="wrap_content"
+                      android:layout_weight="1" android:paddingStart="8dp" android:textColor="#FFFFFF" android:textStyle="bold" />
+                  <Button android:id="@+id/selaction" style="@style/Widget.AppCompat.Button.Borderless"
+                      android:layout_width="wrap_content" android:layout_height="wrap_content" android:textColor="#FFFFFF" />
+                  <Button android:id="@+id/selcancel" style="@style/Widget.AppCompat.Button.Borderless"
+                      android:layout_width="wrap_content" android:layout_height="wrap_content" android:textColor="#FFFFFF" android:text="Cancel" />
+              </LinearLayout>
           </LinearLayout>
           SK_EOF
           mkdir -p app/src/main/res/layout
@@ -387,12 +685,19 @@ jobs:
                   android:scaleType="fitCenter" />
               <VideoView android:id="@+id/vid" android:layout_width="match_parent" android:layout_height="match_parent"
                   android:layout_gravity="center" />
+              <TextView android:id="@+id/count" android:layout_width="wrap_content" android:layout_height="wrap_content"
+                  android:layout_gravity="top|center_horizontal" android:layout_marginTop="36dp"
+                  android:background="#99000000" android:textColor="#FFFFFF" android:paddingHorizontal="12dp" android:paddingVertical="4dp" />
               <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content"
-                  android:layout_gravity="bottom" android:orientation="horizontal" android:padding="12dp">
+                  android:layout_gravity="bottom" android:orientation="horizontal" android:padding="10dp">
                   <Button android:id="@+id/save" style="@style/Widget.AppCompat.Button.Colored"
-                      android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:text="Save" />
+                      android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:textSize="13sp" android:text="Save" />
+                  <Button android:id="@+id/del" style="@style/Widget.AppCompat.Button.Colored"
+                      android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:textSize="13sp" android:text="Delete" />
                   <Button android:id="@+id/share" style="@style/Widget.AppCompat.Button.Colored"
-                      android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:text="Share" />
+                      android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:textSize="13sp" android:text="Share" />
+                  <Button android:id="@+id/repost" style="@style/Widget.AppCompat.Button.Colored"
+                      android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:textSize="13sp" android:text="Repost" />
               </LinearLayout>
           </FrameLayout>
           SK_EOF
@@ -407,6 +712,10 @@ jobs:
                   android:layout_gravity="bottom|start" android:layout_margin="6dp"
                   android:background="#99000000" android:textColor="#FFFFFF" android:textSize="11sp"
                   android:paddingHorizontal="7dp" android:paddingVertical="2dp" />
+              <TextView android:id="@+id/check" android:layout_width="wrap_content" android:layout_height="wrap_content"
+                  android:layout_gravity="top|end" android:layout_margin="6dp" android:text="✓"
+                  android:background="#0F766E" android:textColor="#FFFFFF" android:textSize="18sp" android:textStyle="bold"
+                  android:paddingHorizontal="8dp" android:visibility="gone" />
           </FrameLayout>
           SK_EOF
           mkdir -p app/src/main/res/mipmap-anydpi
@@ -452,6 +761,9 @@ jobs:
           rootProject.name = "StatusKeep"
           include(":app")
           SK_EOF
+      - name: Write signing key
+        run: |
+          echo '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' | base64 -d > app/debug.keystore
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
