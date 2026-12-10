@@ -1,4 +1,4 @@
-name: Build StatusKeep APK
+name: Build StatusVault APK
 on:
   push:
     branches: [main, master]
@@ -23,8 +23,8 @@ jobs:
                   applicationId = "app.statuskeep"
                   minSdk = 29
                   targetSdk = 34
-                  versionCode = 2
-                  versionName = "2.0"
+                  versionCode = 3
+                  versionName = "3.0"
               }
               signingConfigs {
                   getByName("debug") {
@@ -58,7 +58,7 @@ jobs:
                   android:allowBackup="true"
                   android:icon="@mipmap/ic_launcher"
                   android:roundIcon="@mipmap/ic_launcher"
-                  android:label="StatusKeep"
+                  android:label="StatusVault"
                   android:theme="@style/Theme.StatusKeep">
                   <activity android:name=".MainActivity" android:exported="true">
                       <intent-filter>
@@ -74,25 +74,30 @@ jobs:
           cat > app/src/main/java/app/statuskeep/MainActivity.kt <<'SK_EOF'
           package app.statuskeep
 
+          import android.content.Context
           import android.content.Intent
-          import android.graphics.Paint
+          import android.media.MediaMetadataRetriever
           import android.net.Uri
           import android.os.Build
           import android.os.Bundle
+          import android.os.Handler
+          import android.os.Looper
           import android.provider.DocumentsContract
+          import android.text.InputType
+          import android.text.SpannableString
+          import android.text.Spanned
+          import android.text.style.ForegroundColorSpan
           import android.view.LayoutInflater
           import android.view.View
           import android.view.ViewGroup
-          import android.widget.Button
+          import android.widget.EditText
           import android.widget.ImageView
-          import android.widget.LinearLayout
           import android.widget.TextView
           import android.widget.Toast
           import androidx.activity.OnBackPressedCallback
           import androidx.activity.result.contract.ActivityResultContracts
           import androidx.appcompat.app.AlertDialog
           import androidx.appcompat.app.AppCompatActivity
-          import androidx.appcompat.widget.SwitchCompat
           import androidx.recyclerview.widget.GridLayoutManager
           import androidx.recyclerview.widget.RecyclerView
           import androidx.swiperefreshlayout.widget.SwipeRefreshLayout
@@ -100,24 +105,41 @@ jobs:
           import androidx.work.PeriodicWorkRequestBuilder
           import androidx.work.WorkManager
           import com.bumptech.glide.Glide
+          import java.util.concurrent.ConcurrentHashMap
+          import java.util.concurrent.Executors
           import java.util.concurrent.TimeUnit
 
           class MainActivity : AppCompatActivity() {
               private var statuses: List<Status> = emptyList()
               private var gallery: List<Status> = emptyList()
               private var shown: List<Status> = emptyList()
-              private var tab = 0
+              private var tabIdx = 0
+              private var filter = 0
+              private var timeFilter = 0
+              private var selecting = false
               private val selected = LinkedHashSet<String>()
               private var pendingKey = "tree_wa"
+              private var lockShown = false
               private lateinit var adapter: Adapter
-              private lateinit var tabs: List<TextView>
-              private lateinit var info: TextView
-              private lateinit var empty: TextView
-              private lateinit var saveAll: Button
               private lateinit var refresh: SwipeRefreshLayout
-              private lateinit var selBar: LinearLayout
+              private lateinit var list: RecyclerView
+              private lateinit var emptyBox: View
+              private lateinit var empty: TextView
+              private lateinit var connect: TextView
+              private lateinit var chatPanel: View
+              private lateinit var filterRow: View
+              private lateinit var banner: View
+              private lateinit var selBar: View
               private lateinit var selCount: TextView
-              private lateinit var selAction: Button
+              private lateinit var selPrimary: TextView
+              private lateinit var selDelete: TextView
+              private lateinit var autoDot: View
+              private lateinit var chipSelect: TextView
+              private lateinit var segs: List<View>
+              private lateinit var lbls: List<TextView>
+              private lateinit var chips: List<TextView>
+              private lateinit var badgeRecent: TextView
+              private lateinit var badgeSaved: TextView
 
               private val pickTree = registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
                   if (uri != null) {
@@ -126,6 +148,8 @@ jobs:
                       load()
                   }
               }
+
+              private fun toast(m: String) = Toast.makeText(this, m, Toast.LENGTH_SHORT).show()
 
               private fun initialUri(business: Boolean): Uri {
                   val path = if (Build.VERSION.SDK_INT >= 30) {
@@ -140,68 +164,68 @@ jobs:
               override fun onCreate(savedInstanceState: Bundle?) {
                   super.onCreate(savedInstanceState)
                   setContentView(R.layout.activity_main)
-                  info = findViewById(R.id.info)
-                  empty = findViewById(R.id.empty)
-                  saveAll = findViewById(R.id.saveall)
+                  val sp = SpannableString("StatusVault")
+                  sp.setSpan(ForegroundColorSpan(0xFF0E9A66.toInt()), 6, 11, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                  findViewById<TextView>(R.id.title).text = sp
+
                   refresh = findViewById(R.id.refresh)
+                  list = findViewById(R.id.list)
+                  emptyBox = findViewById(R.id.empty_box)
+                  empty = findViewById(R.id.empty)
+                  connect = findViewById(R.id.connect)
+                  chatPanel = findViewById(R.id.chat_panel)
+                  filterRow = findViewById(R.id.filter_row)
+                  banner = findViewById(R.id.banner)
                   selBar = findViewById(R.id.selbar)
-                  selCount = findViewById(R.id.selcount)
-                  selAction = findViewById(R.id.selaction)
-                  tabs = listOf(R.id.tab_all, R.id.tab_photos, R.id.tab_videos, R.id.tab_saved).map { findViewById<TextView>(it) }
-                  tabs.forEachIndexed { i, t -> t.setOnClickListener { tab = i; selected.clear(); applyFilter() } }
+                  selCount = findViewById(R.id.sel_count)
+                  selPrimary = findViewById(R.id.sel_primary)
+                  selDelete = findViewById(R.id.sel_delete)
+                  autoDot = findViewById(R.id.auto_dot)
+                  chipSelect = findViewById(R.id.chip_select)
+                  badgeRecent = findViewById(R.id.badge_recent)
+                  badgeSaved = findViewById(R.id.badge_saved)
+                  segs = listOf(R.id.seg_recent, R.id.seg_saved, R.id.seg_chat).map { findViewById<View>(it) }
+                  lbls = listOf(R.id.lbl_recent, R.id.lbl_saved, R.id.lbl_chat).map { findViewById<TextView>(it) }
+                  chips = listOf(R.id.chip_all, R.id.chip_photos, R.id.chip_videos).map { findViewById<TextView>(it) }
 
-                  adapter = Adapter(selected, { i -> if (selected.isNotEmpty()) toggle(i) else open(i) }, { i -> toggle(i) })
-                  findViewById<RecyclerView>(R.id.list).apply {
-                      layoutManager = GridLayoutManager(this@MainActivity, 3)
-                      adapter = this@MainActivity.adapter
-                  }
+                  adapter = Adapter(selected, { i -> onItem(i) }, { i -> onLongItem(i) })
+                  list.layoutManager = GridLayoutManager(this, 2)
+                  list.adapter = adapter
+                  applyCols()
+
+                  segs.forEachIndexed { i, v -> v.setOnClickListener { tabIdx = i; selecting = false; selected.clear(); applyUi() } }
+                  chips.forEachIndexed { i, c -> c.setOnClickListener { filter = i; applyUi() } }
+                  chipSelect.setOnClickListener { if (selecting) exitSelection() else { selecting = true; applyUi() } }
+                  findViewById<View>(R.id.banner_all).setOnClickListener { shown.forEach { selected.add(it.uri.toString()) }; applyUi() }
+                  findViewById<View>(R.id.sel_x).setOnClickListener { exitSelection() }
+                  selPrimary.setOnClickListener { primaryAction() }
+                  selDelete.setOnClickListener { deleteSelected() }
+                  findViewById<View>(R.id.btn_search).setOnClickListener { timeDialog() }
+                  findViewById<View>(R.id.btn_settings).setOnClickListener { showMenu() }
+                  findViewById<View>(R.id.pill_auto).setOnClickListener { toggleAuto() }
+                  connect.setOnClickListener { pendingKey = "tree_wa"; pickTree.launch(initialUri(false)) }
+                  findViewById<View>(R.id.chat_open).setOnClickListener { openChat() }
                   refresh.setOnRefreshListener { load() }
+                  if (Saver.prefs(this).getBoolean("auto", false)) schedule(true)
 
-                  findViewById<Button>(R.id.choose).setOnClickListener {
-                      AlertDialog.Builder(this)
-                          .setTitle("Connect which app?")
-                          .setItems(arrayOf("WhatsApp", "WhatsApp Business")) { _, which ->
-                              pendingKey = if (which == 1) "tree_biz" else "tree_wa"
-                              Toast.makeText(this, "Tap \"Use this folder\", then Allow", Toast.LENGTH_LONG).show()
-                              pickTree.launch(initialUri(which == 1))
-                          }.show()
-                  }
-                  saveAll.setOnClickListener {
-                      val todo = statuses.filter { !Saver.isSaved(this, it.name) }
-                      Thread {
-                          val ok = todo.count { Saver.save(this, it) }
-                          runOnUiThread {
-                              Toast.makeText(this, "$ok saved", Toast.LENGTH_SHORT).show()
-                              load()
-                          }
-                      }.start()
-                  }
-
-                  val auto = findViewById<SwitchCompat>(R.id.auto)
-                  auto.isChecked = Saver.prefs(this).getBoolean("auto", false)
-                  auto.setOnCheckedChangeListener { _, on ->
-                      Saver.prefs(this).edit().putBoolean("auto", on).apply()
-                      schedule(on)
-                      if (on) {
-                          Toast.makeText(this, "Auto-save on. New statuses are saved in the background.", Toast.LENGTH_LONG).show()
-                          load()
-                      }
-                  }
-                  if (auto.isChecked) schedule(true)
-
-                  findViewById<Button>(R.id.selcancel).setOnClickListener { clearSelection() }
-                  selAction.setOnClickListener { runSelection() }
                   onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
                       override fun handleOnBackPressed() {
-                          if (selected.isNotEmpty()) clearSelection()
+                          if (selecting) exitSelection()
                           else { isEnabled = false; onBackPressedDispatcher.onBackPressed() }
                       }
                   })
+                  applyUi()
               }
 
               override fun onResume() {
                   super.onResume()
+                  checkLock()
                   load()
+              }
+
+              override fun onStop() {
+                  Holder.lastStop = System.currentTimeMillis()
+                  super.onStop()
               }
 
               private fun schedule(on: Boolean) {
@@ -212,9 +236,19 @@ jobs:
                   ) else wm.cancelUniqueWork("auto")
               }
 
+              private fun toggleAuto() {
+                  val on = !Saver.prefs(this).getBoolean("auto", false)
+                  Saver.prefs(this).edit().putBoolean("auto", on).apply()
+                  schedule(on)
+                  toast(if (on) "Auto-Save on. New statuses are saved in the background." else "Auto-Save off")
+                  if (on) load()
+                  applyUi()
+              }
+
               private fun load() {
                   Thread {
                       val st = Saver.scan(this)
+                      Saver.syncSeen(this, st)
                       var gal = Saver.sync(this)
                       if (Saver.prefs(this).getBoolean("auto", false)) {
                           var n = 0
@@ -226,84 +260,267 @@ jobs:
                           gallery = gal
                           refresh.isRefreshing = false
                           selected.clear()
-                          applyFilter()
+                          applyUi()
                       }
                   }.start()
               }
 
-              private fun applyFilter() {
-                  shown = when (tab) {
-                      1 -> statuses.filter { !it.isVideo }
-                      2 -> statuses.filter { it.isVideo }
-                      3 -> gallery
-                      else -> statuses
+              private fun applyCols() {
+                  val n = Saver.prefs(this).getInt("cols", 2)
+                  (list.layoutManager as GridLayoutManager).spanCount = n
+                  adapter.cols = n
+                  list.adapter = adapter
+              }
+
+              private fun applyUi() {
+                  val base = if (tabIdx == 1) gallery else statuses
+                  val now = System.currentTimeMillis()
+                  val limit = when (timeFilter) { 1 -> 3600000L; 2 -> 21600000L; else -> Long.MAX_VALUE }
+                  shown = base.filter { s ->
+                      (filter == 0 || (filter == 1 && !s.isVideo) || (filter == 2 && s.isVideo)) &&
+                          (limit == Long.MAX_VALUE || now - s.time <= limit)
                   }
-                  adapter.list = shown
-                  adapter.galleryMode = tab == 3
-                  adapter.notifyDataSetChanged()
-                  tabs.forEachIndexed { i, t ->
-                      t.alpha = if (i == tab) 1f else 0.5f
-                      t.paintFlags = if (i == tab) t.paintFlags or Paint.UNDERLINE_TEXT_FLAG
-                      else t.paintFlags and Paint.UNDERLINE_TEXT_FLAG.inv()
+                  val chat = tabIdx == 2
+                  badgeRecent.text = statuses.size.toString()
+                  badgeSaved.text = gallery.size.toString()
+                  segs.forEachIndexed { i, v ->
+                      val on = i == tabIdx
+                      v.setBackgroundResource(if (on) R.drawable.bg_seg_on else 0)
+                      lbls[i].setTextColor(if (on) 0xFF0E9A66.toInt() else 0xFF5B6678.toInt())
                   }
-                  info.text = "${statuses.size} statuses  |  ${gallery.size} saved"
+                  badgeRecent.setBackgroundResource(if (tabIdx == 0) R.drawable.bg_badge_green else R.drawable.bg_badge_gray)
+                  badgeRecent.setTextColor(if (tabIdx == 0) 0xFF0E7A52.toInt() else 0xFF4A5568.toInt())
+                  badgeSaved.setBackgroundResource(if (tabIdx == 1) R.drawable.bg_badge_green else R.drawable.bg_badge_gray)
+                  badgeSaved.setTextColor(if (tabIdx == 1) 0xFF0E7A52.toInt() else 0xFF4A5568.toInt())
+                  chips.forEachIndexed { i, c ->
+                      val on = i == filter
+                      c.setBackgroundResource(if (on) R.drawable.bg_chip_green else R.drawable.bg_chip_outline)
+                      c.setTextColor(if (on) 0xFFFFFFFF.toInt() else 0xFF2A3650.toInt())
+                  }
+                  chipSelect.text = if (selecting) "☑  Cancel" else "☑  Select"
+                  chipSelect.setBackgroundResource(if (selecting) R.drawable.bg_chip_light else R.drawable.bg_chip_outline)
+                  chipSelect.setTextColor(if (selecting) 0xFF0E7A52.toInt() else 0xFF2A3650.toInt())
+                  autoDot.setBackgroundResource(
+                      if (Saver.prefs(this).getBoolean("auto", false)) R.drawable.bg_dot_on else R.drawable.bg_dot_off
+                  )
+
+                  refresh.visibility = if (chat) View.GONE else View.VISIBLE
+                  chatPanel.visibility = if (chat) View.VISIBLE else View.GONE
+                  filterRow.visibility = if (chat) View.GONE else View.VISIBLE
+                  banner.visibility = if (selecting && !chat) View.VISIBLE else View.GONE
+                  selBar.visibility = if (selecting && !chat) View.VISIBLE else View.GONE
+
                   val hasFolder = listOf("tree", "tree_wa", "tree_biz").any { Saver.prefs(this).getString(it, null) != null }
+                  val showEmpty = !chat && shown.isEmpty()
+                  emptyBox.visibility = if (showEmpty) View.VISIBLE else View.GONE
+                  connect.visibility = if (showEmpty && tabIdx == 0 && !hasFolder) View.VISIBLE else View.GONE
                   empty.text = when {
-                      tab == 3 -> "Nothing saved yet. Open a status and tap Save, or turn on Auto-save."
-                      !hasFolder -> "Tap Choose folder, pick WhatsApp, then tap \"Use this folder\" and Allow. You only do this once."
+                      tabIdx == 1 -> "Nothing saved yet. Open a status and tap Save, or turn on Auto-Save."
+                      !hasFolder -> "Connect your WhatsApp folder once, then your statuses appear here. Tap \"Use this folder\" and Allow."
+                      statuses.isNotEmpty() -> "Nothing matches these filters."
                       else -> "No statuses found. View a few statuses in WhatsApp so they download, then pull down to refresh."
                   }
-                  empty.visibility = if (shown.isEmpty()) View.VISIBLE else View.GONE
-                  saveAll.isEnabled = statuses.any { !Saver.isSaved(this, it.name) }
-                  updateSelBar()
-              }
 
-              private fun updateSelBar() {
-                  selBar.visibility = if (selected.isEmpty()) View.GONE else View.VISIBLE
-                  selCount.text = "${selected.size} selected"
-                  selAction.text = if (tab == 3) "Delete" else "Save"
-              }
-
-              private fun clearSelection() {
-                  selected.clear()
+                  adapter.list = shown
+                  adapter.galleryMode = tabIdx == 1
+                  adapter.selecting = selecting
                   adapter.notifyDataSetChanged()
-                  updateSelBar()
+                  updateBar()
+              }
+
+              private fun updateBar() {
+                  selCount.text = "${selected.size} Selected"
+                  if (tabIdx == 1) {
+                      selPrimary.text = "Share"
+                      selPrimary.setCompoundDrawablesWithIntrinsicBounds(0, 0, 0, 0)
+                  } else {
+                      selPrimary.text = "Save All"
+                      selPrimary.setCompoundDrawablesWithIntrinsicBounds(R.drawable.ic_download, 0, 0, 0)
+                  }
+                  selDelete.visibility = if (tabIdx == 1) View.VISIBLE else View.GONE
+              }
+
+              private fun exitSelection() {
+                  selecting = false
+                  selected.clear()
+                  applyUi()
+              }
+
+              private fun onItem(i: Int) {
+                  if (selecting) toggle(i)
+                  else {
+                      Holder.list = shown
+                      startActivity(Intent(this, ViewerActivity::class.java).putExtra("index", i).putExtra("gallery", tabIdx == 1))
+                  }
+              }
+
+              private fun onLongItem(i: Int) {
+                  if (!selecting) { selecting = true; selected.add(shown[i].uri.toString()); applyUi() }
+                  else toggle(i)
               }
 
               private fun toggle(i: Int) {
                   val k = shown[i].uri.toString()
                   if (!selected.add(k)) selected.remove(k)
                   adapter.notifyItemChanged(i)
-                  updateSelBar()
+                  updateBar()
               }
 
-              private fun open(i: Int) {
-                  Holder.list = shown
-                  startActivity(Intent(this, ViewerActivity::class.java).putExtra("index", i).putExtra("gallery", tab == 3))
+              private fun primaryAction() {
+                  if (tabIdx == 1) { shareSelected(); return }
+                  val picks = if (selected.isEmpty()) shown else shown.filter { selected.contains(it.uri.toString()) }
+                  val todo = picks.filter { !Saver.isSaved(this, it.name) }
+                  Thread {
+                      val n = todo.count { Saver.save(this, it) }
+                      runOnUiThread {
+                          toast("$n saved")
+                          selecting = false
+                          selected.clear()
+                          load()
+                      }
+                  }.start()
               }
 
-              private fun runSelection() {
+              private fun deleteSelected() {
                   val picks = shown.filter { selected.contains(it.uri.toString()) }
-                  if (picks.isEmpty()) return
-                  if (tab == 3) {
-                      AlertDialog.Builder(this)
-                          .setMessage("Delete ${picks.size} saved item(s) from your phone?")
-                          .setPositiveButton("Delete") { _, _ ->
-                              Thread {
-                                  picks.forEach { Saver.delete(this, it) }
-                                  runOnUiThread { load() }
-                              }.start()
+                  if (picks.isEmpty()) { toast("Select items first"); return }
+                  AlertDialog.Builder(this)
+                      .setMessage("Delete ${picks.size} saved item(s) from your phone?")
+                      .setPositiveButton("Delete") { _, _ ->
+                          Thread {
+                              picks.forEach { Saver.delete(this, it) }
+                              runOnUiThread { selecting = false; selected.clear(); load() }
+                          }.start()
+                      }
+                      .setNegativeButton("Cancel", null).show()
+              }
+
+              private fun shareSelected() {
+                  val uris = ArrayList<Uri>(shown.filter { selected.contains(it.uri.toString()) }.map { it.uri })
+                  if (uris.isEmpty()) { toast("Select items first"); return }
+                  try {
+                      val send = Intent(Intent.ACTION_SEND_MULTIPLE).apply {
+                          type = "*/*"
+                          putParcelableArrayListExtra(Intent.EXTRA_STREAM, uris)
+                          addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                      }
+                      startActivity(Intent.createChooser(send, "Share"))
+                  } catch (e: Exception) { toast("Couldn't share") }
+              }
+
+              private fun timeDialog() {
+                  AlertDialog.Builder(this).setTitle("Show statuses from")
+                      .setItems(arrayOf("Any time", "Last hour", "Last 6 hours")) { _, i -> timeFilter = i; applyUi() }.show()
+              }
+
+              private fun openChat() {
+                  val digits = findViewById<EditText>(R.id.chat_number).text.toString().filter { it.isDigit() }
+                  if (digits.isEmpty()) { toast("Enter a phone number"); return }
+                  try {
+                      startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://wa.me/$digits")))
+                  } catch (e: Exception) { toast("Couldn't open WhatsApp") }
+              }
+
+              private fun ask(title: String, hint: String, type: Int, cb: (String) -> Unit) {
+                  val et = EditText(this)
+                  et.hint = hint
+                  et.inputType = type
+                  AlertDialog.Builder(this).setTitle(title).setView(et)
+                      .setPositiveButton("OK") { _, _ -> val v = et.text.toString().trim(); if (v.isNotEmpty()) cb(v) }
+                      .setNegativeButton("Cancel", null).show()
+              }
+
+              private fun checkLock() {
+                  val content = findViewById<View>(android.R.id.content)
+                  val pin = Saver.prefs(this).getString("pin", null)
+                  if (pin == null) { content.visibility = View.VISIBLE; return }
+                  val now = System.currentTimeMillis()
+                  if (Holder.unlocked && now - Holder.lastStop < 30000) { content.visibility = View.VISIBLE; return }
+                  Holder.unlocked = false
+                  content.visibility = View.INVISIBLE
+                  if (lockShown) return
+                  lockShown = true
+                  val et = EditText(this)
+                  et.hint = "PIN"
+                  et.inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_VARIATION_PASSWORD
+                  val d = AlertDialog.Builder(this).setTitle("StatusVault is locked").setView(et).setCancelable(false)
+                      .setPositiveButton("Unlock", null)
+                      .setNegativeButton("Exit") { _, _ -> finishAffinity() }.create()
+                  d.setOnShowListener {
+                      d.getButton(android.content.DialogInterface.BUTTON_POSITIVE).setOnClickListener {
+                          if (et.text.toString() == pin) {
+                              Holder.unlocked = true
+                              lockShown = false
+                              content.visibility = View.VISIBLE
+                              d.dismiss()
+                          } else {
+                              et.setText("")
+                              toast("Wrong PIN")
                           }
-                          .setNegativeButton("Cancel", null).show()
-                  } else {
-                      Thread {
-                          val n = picks.count { Saver.save(this, it) }
-                          runOnUiThread {
-                              Toast.makeText(this, "$n saved", Toast.LENGTH_SHORT).show()
-                              load()
-                          }
-                      }.start()
+                      }
                   }
+                  d.show()
+              }
+
+              private fun showMenu() {
+                  val hasPin = Saver.prefs(this).getString("pin", null) != null
+                  val items = mutableListOf("Connect WhatsApp", "Connect WhatsApp Business", "Grid size", if (hasPin) "Change PIN" else "Set PIN lock")
+                  if (hasPin) items.add("Remove PIN")
+                  items.add("How to use")
+                  AlertDialog.Builder(this).setItems(items.toTypedArray()) { _, which ->
+                      when (items[which]) {
+                          "Connect WhatsApp" -> { pendingKey = "tree_wa"; pickTree.launch(initialUri(false)) }
+                          "Connect WhatsApp Business" -> { pendingKey = "tree_biz"; pickTree.launch(initialUri(true)) }
+                          "Grid size" -> AlertDialog.Builder(this).setTitle("Grid size")
+                              .setItems(arrayOf("2 columns", "3 columns", "4 columns")) { _, i ->
+                                  Saver.prefs(this).edit().putInt("cols", i + 2).apply()
+                                  applyCols()
+                              }.show()
+                          "Set PIN lock", "Change PIN" -> ask("New PIN (4 or more digits)", "PIN", InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_VARIATION_PASSWORD) { v ->
+                              if (v.length < 4) toast("Use at least 4 digits")
+                              else { Saver.prefs(this).edit().putString("pin", v).apply(); Holder.unlocked = true; toast("PIN set") }
+                          }
+                          "Remove PIN" -> { Saver.prefs(this).edit().remove("pin").apply(); toast("PIN removed") }
+                          "How to use" -> AlertDialog.Builder(this).setTitle("How to use")
+                              .setMessage("1. Open statuses in WhatsApp so they download.\n2. Pull down here to refresh.\n3. Tap a status to preview, save or repost. Tap Select, or long-press, to pick many.\n4. Turn on Auto-Save to keep new statuses automatically.\n5. Direct Chat opens a WhatsApp chat without saving the number.")
+                              .setPositiveButton("OK", null).show()
+                          else -> { }
+                      }
+                      Unit
+                  }.show()
+              }
+          }
+
+          object Durations {
+              val cache = ConcurrentHashMap<String, String>()
+              private val pool = Executors.newFixedThreadPool(2)
+              private val main = Handler(Looper.getMainLooper())
+
+              fun fetch(ctx: Context, s: Status, cb: (String, String) -> Unit) {
+                  val app = ctx.applicationContext
+                  pool.execute {
+                      var text = "0:00"
+                      try {
+                          val r = MediaMetadataRetriever()
+                          r.setDataSource(app, s.uri)
+                          val ms = r.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
+                          r.release()
+                          val sec = ms / 1000
+                          text = "%d:%02d".format(sec / 60, sec % 60)
+                      } catch (e: Exception) { }
+                      cache[s.name] = text
+                      main.post { cb(s.name, text) }
+                  }
+              }
+          }
+
+          fun ago(t: Long): String {
+              val m = (System.currentTimeMillis() - t) / 60000
+              return when {
+                  m < 1 -> "just now"
+                  m < 60 -> "${m}m ago"
+                  m < 1440 -> "${m / 60}h ago"
+                  else -> "${m / 1440}d ago"
               }
           }
 
@@ -314,16 +531,23 @@ jobs:
           ) : RecyclerView.Adapter<Adapter.VH>() {
               var list: List<Status> = emptyList()
               var galleryMode = false
+              var selecting = false
+              var cols = 2
 
               class VH(v: View) : RecyclerView.ViewHolder(v) {
-                  val img: ImageView = v.findViewById(R.id.thumb)
-                  val tag: TextView = v.findViewById(R.id.tag)
-                  val check: TextView = v.findViewById(R.id.check)
+                  val thumb: ImageView = v.findViewById(R.id.thumb)
+                  val pill: TextView = v.findViewById(R.id.pill)
+                  val sel: TextView = v.findViewById(R.id.sel)
+                  val avatar: TextView = v.findViewById(R.id.avatar)
+                  val name: TextView = v.findViewById(R.id.name)
+                  val time: TextView = v.findViewById(R.id.time)
+                  val saved: TextView = v.findViewById(R.id.savedtag)
+                  val border: View = v.findViewById(R.id.border)
               }
 
               override fun onCreateViewHolder(p: ViewGroup, t: Int): VH {
                   val v = LayoutInflater.from(p.context).inflate(R.layout.item_status, p, false)
-                  v.layoutParams.height = (p.resources.displayMetrics.widthPixels / 3) * 16 / 9
+                  v.layoutParams.height = (p.resources.displayMetrics.widthPixels / cols) * 4 / 3
                   return VH(v)
               }
 
@@ -331,13 +555,35 @@ jobs:
 
               override fun onBindViewHolder(h: VH, i: Int) {
                   val s = list[i]
-                  Glide.with(h.img).load(s.uri).centerCrop().into(h.img)
-                  val saved = !galleryMode && Saver.isSaved(h.itemView.context, s.name)
-                  h.tag.visibility = if (saved || s.isVideo) View.VISIBLE else View.GONE
-                  h.tag.text = if (saved && s.isVideo) "Video | Saved" else if (saved) "Saved" else "Video"
+                  val ctx = h.itemView.context
+                  Glide.with(h.thumb).load(s.uri).centerCrop().into(h.thumb)
+                  h.name.text = if (s.isVideo) "Video" else "Photo"
+                  h.avatar.text = if (s.isVideo) "🎬" else "📷"
+                  var t = ago(s.time)
+                  if (!galleryMode && !Saver.isSeen(ctx, s.name)) t += "  •  New"
+                  h.time.text = t
                   val on = selected.contains(s.uri.toString())
-                  h.check.visibility = if (on) View.VISIBLE else View.GONE
-                  h.img.alpha = if (on) 0.5f else 1f
+                  h.border.visibility = if (on) View.VISIBLE else View.GONE
+                  h.sel.visibility = if (selecting) View.VISIBLE else View.GONE
+                  h.sel.setBackgroundResource(if (on) R.drawable.bg_sel_on else R.drawable.bg_sel_off)
+                  h.sel.text = if (on) "✓" else ""
+                  h.saved.visibility = if (!galleryMode && Saver.isSaved(ctx, s.name)) View.VISIBLE else View.GONE
+                  if (s.isVideo) {
+                      val d = Durations.cache[s.name]
+                      h.pill.tag = s.name
+                      if (d != null) {
+                          h.pill.text = "▶  $d"
+                          h.pill.visibility = View.VISIBLE
+                      } else {
+                          h.pill.visibility = View.GONE
+                          Durations.fetch(ctx, s) { key, text ->
+                              if (h.pill.tag == key) { h.pill.text = "▶  $text"; h.pill.visibility = View.VISIBLE }
+                          }
+                      }
+                  } else {
+                      h.pill.tag = null
+                      h.pill.visibility = View.GONE
+                  }
                   h.itemView.setOnClickListener { val p = h.bindingAdapterPosition; if (p != RecyclerView.NO_POSITION) onClick(p) }
                   h.itemView.setOnLongClickListener { val p = h.bindingAdapterPosition; if (p != RecyclerView.NO_POSITION) onLong(p); true }
               }
@@ -361,7 +607,11 @@ jobs:
 
           data class Status(val uri: Uri, val name: String, val isVideo: Boolean, val time: Long)
 
-          object Holder { var list: List<Status> = emptyList() }
+          object Holder {
+              var list: List<Status> = emptyList()
+              var lastStop = 0L
+              var unlocked = false
+          }
 
           object Saver {
               fun prefs(c: Context): SharedPreferences = c.getSharedPreferences("sk", Context.MODE_PRIVATE)
@@ -379,6 +629,29 @@ jobs:
                   val s = HashSet(prefs(c).getStringSet("saved", emptySet())!!)
                   s.remove(name)
                   prefs(c).edit().putStringSet("saved", s).apply()
+              }
+
+              fun isSeen(c: Context, name: String): Boolean =
+                  prefs(c).getStringSet("seen", emptySet())!!.contains(name)
+
+              fun markSeen(c: Context, name: String) {
+                  val s = HashSet(prefs(c).getStringSet("seen", emptySet())!!)
+                  if (s.add(name)) prefs(c).edit().putStringSet("seen", s).apply()
+              }
+
+              /** First run marks everything as seen; later runs forget statuses that have expired. */
+              fun syncSeen(c: Context, list: List<Status>) {
+                  val p = prefs(c)
+                  val cur = HashSet(p.getStringSet("seen", emptySet())!!)
+                  if (!p.getBoolean("seen_init", false)) {
+                      list.forEach { cur.add(it.name) }
+                      p.edit().putBoolean("seen_init", true).putStringSet("seen", cur).apply()
+                      return
+                  }
+                  if (list.isNotEmpty()) {
+                      cur.retainAll(list.map { it.name }.toSet())
+                      p.edit().putStringSet("seen", cur).apply()
+                  }
               }
 
               fun mime(name: String): String {
@@ -581,6 +854,7 @@ jobs:
 
               private fun render() {
                   val s = list[i]
+                  if (!gallery) Saver.markSeen(this, s.name)
                   count.text = "${i + 1} / ${list.size}"
                   vid.stopPlayback()
                   if (s.isVideo) {
@@ -617,64 +891,299 @@ jobs:
           }
           SK_EOF
           mkdir -p app/src/main/res/drawable
+          cat > app/src/main/res/drawable/bg_avatar.xml <<'SK_EOF'
+          <shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="oval">
+              <solid android:color="#2A3550" /><stroke android:width="2dp" android:color="#19B87A" />
+          </shape>
+          SK_EOF
+          mkdir -p app/src/main/res/drawable
+          cat > app/src/main/res/drawable/bg_badge_gray.xml <<'SK_EOF'
+          <shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
+              <solid android:color="#D9DFE7" /><corners android:radius="12dp" />
+          </shape>
+          SK_EOF
+          mkdir -p app/src/main/res/drawable
+          cat > app/src/main/res/drawable/bg_badge_green.xml <<'SK_EOF'
+          <shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
+              <solid android:color="#CDEFDD" /><corners android:radius="12dp" />
+          </shape>
+          SK_EOF
+          mkdir -p app/src/main/res/drawable
+          cat > app/src/main/res/drawable/bg_banner.xml <<'SK_EOF'
+          <shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
+              <solid android:color="#E8F6EF" /><corners android:radius="18dp" /><stroke android:width="1dp" android:color="#CBE8DA" />
+          </shape>
+          SK_EOF
+          mkdir -p app/src/main/res/drawable
+          cat > app/src/main/res/drawable/bg_bar.xml <<'SK_EOF'
+          <shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
+              <solid android:color="#111A33" /><corners android:radius="28dp" />
+          </shape>
+          SK_EOF
+          mkdir -p app/src/main/res/drawable
+          cat > app/src/main/res/drawable/bg_border_green.xml <<'SK_EOF'
+          <shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
+              <solid android:color="#00000000" /><corners android:radius="22dp" /><stroke android:width="3dp" android:color="#19B87A" />
+          </shape>
+          SK_EOF
+          mkdir -p app/src/main/res/drawable
+          cat > app/src/main/res/drawable/bg_btn_delete.xml <<'SK_EOF'
+          <shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
+              <solid android:color="#4A1F35" /><corners android:radius="22dp" />
+          </shape>
+          SK_EOF
+          mkdir -p app/src/main/res/drawable
+          cat > app/src/main/res/drawable/bg_btn_green.xml <<'SK_EOF'
+          <shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
+              <solid android:color="#19B87A" /><corners android:radius="22dp" />
+          </shape>
+          SK_EOF
+          mkdir -p app/src/main/res/drawable
+          cat > app/src/main/res/drawable/bg_card_img.xml <<'SK_EOF'
+          <shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
+              <solid android:color="#D5DBE3" /><corners android:radius="22dp" />
+          </shape>
+          SK_EOF
+          mkdir -p app/src/main/res/drawable
+          cat > app/src/main/res/drawable/bg_chip_green.xml <<'SK_EOF'
+          <shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
+              <solid android:color="#0E9A66" /><corners android:radius="22dp" />
+          </shape>
+          SK_EOF
+          mkdir -p app/src/main/res/drawable
+          cat > app/src/main/res/drawable/bg_chip_light.xml <<'SK_EOF'
+          <shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
+              <solid android:color="#E8F6EF" /><corners android:radius="22dp" /><stroke android:width="1dp" android:color="#BFE3D1" />
+          </shape>
+          SK_EOF
+          mkdir -p app/src/main/res/drawable
+          cat > app/src/main/res/drawable/bg_chip_outline.xml <<'SK_EOF'
+          <shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
+              <solid android:color="#FFFFFF" /><corners android:radius="22dp" /><stroke android:width="1dp" android:color="#DDE3EA" />
+          </shape>
+          SK_EOF
+          mkdir -p app/src/main/res/drawable
+          cat > app/src/main/res/drawable/bg_dot_off.xml <<'SK_EOF'
+          <shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="oval">
+              <solid android:color="#9AA5B4" />
+          </shape>
+          SK_EOF
+          mkdir -p app/src/main/res/drawable
+          cat > app/src/main/res/drawable/bg_dot_on.xml <<'SK_EOF'
+          <shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="oval">
+              <solid android:color="#19B87A" />
+          </shape>
+          SK_EOF
+          mkdir -p app/src/main/res/drawable
+          cat > app/src/main/res/drawable/bg_icon_green.xml <<'SK_EOF'
+          <shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
+              <gradient android:startColor="#22B07D" android:endColor="#0B7F55" android:angle="315" />
+              <corners android:radius="16dp" />
+          </shape>
+          SK_EOF
+          mkdir -p app/src/main/res/drawable
+          cat > app/src/main/res/drawable/bg_input.xml <<'SK_EOF'
+          <shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
+              <solid android:color="#FFFFFF" /><corners android:radius="16dp" /><stroke android:width="1dp" android:color="#DDE3EA" />
+          </shape>
+          SK_EOF
+          mkdir -p app/src/main/res/drawable
+          cat > app/src/main/res/drawable/bg_pill_dark.xml <<'SK_EOF'
+          <shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
+              <solid android:color="#99111A33" /><corners android:radius="14dp" />
+          </shape>
+          SK_EOF
+          mkdir -p app/src/main/res/drawable
+          cat > app/src/main/res/drawable/bg_pill_gray.xml <<'SK_EOF'
+          <shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
+              <solid android:color="#EDF1F5" /><corners android:radius="22dp" /><stroke android:width="1dp" android:color="#E1E7EE" />
+          </shape>
+          SK_EOF
+          mkdir -p app/src/main/res/drawable
+          cat > app/src/main/res/drawable/bg_saved_tag.xml <<'SK_EOF'
+          <shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
+              <solid android:color="#19B87A" /><corners android:radius="10dp" />
+          </shape>
+          SK_EOF
+          mkdir -p app/src/main/res/drawable
+          cat > app/src/main/res/drawable/bg_seg_on.xml <<'SK_EOF'
+          <shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
+              <solid android:color="#FFFFFF" /><corners android:radius="22dp" /><stroke android:width="1dp" android:color="#E1E7EE" />
+          </shape>
+          SK_EOF
+          mkdir -p app/src/main/res/drawable
+          cat > app/src/main/res/drawable/bg_segment.xml <<'SK_EOF'
+          <shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
+              <solid android:color="#E9EEF3" /><corners android:radius="26dp" />
+          </shape>
+          SK_EOF
+          mkdir -p app/src/main/res/drawable
+          cat > app/src/main/res/drawable/bg_sel_off.xml <<'SK_EOF'
+          <shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="oval">
+              <solid android:color="#55000000" /><stroke android:width="2dp" android:color="#E8EDF2" />
+          </shape>
+          SK_EOF
+          mkdir -p app/src/main/res/drawable
+          cat > app/src/main/res/drawable/bg_sel_on.xml <<'SK_EOF'
+          <shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="oval">
+              <solid android:color="#19B87A" />
+          </shape>
+          SK_EOF
+          mkdir -p app/src/main/res/drawable
+          cat > app/src/main/res/drawable/bg_shade.xml <<'SK_EOF'
+          <shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
+              <gradient android:startColor="#00000000" android:endColor="#CC0A1020" android:angle="270" />
+          </shape>
+          SK_EOF
+          mkdir -p app/src/main/res/drawable
+          cat > app/src/main/res/drawable/ic_download.xml <<'SK_EOF'
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="20dp" android:height="20dp" android:viewportWidth="24" android:viewportHeight="24">
+              <path android:strokeColor="#FFFFFF" android:strokeWidth="2.4" android:strokeLineCap="round" android:strokeLineJoin="round"
+                  android:pathData="M12,4 L12,15 M7,10.5 L12,15.5 L17,10.5 M5,19.5 L19,19.5" />
+          </vector>
+          SK_EOF
+          mkdir -p app/src/main/res/drawable
           cat > app/src/main/res/drawable/ic_fg.xml <<'SK_EOF'
           <vector xmlns:android="http://schemas.android.com/apk/res/android"
               android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
               <path android:fillColor="#FFFFFF" android:pathData="M50,28 h8 v22 h12 L54,72 L38,50 h12 z M38,78 h32 v5 h-32 z" />
           </vector>
           SK_EOF
+          mkdir -p app/src/main/res/drawable
+          cat > app/src/main/res/drawable/ic_search.xml <<'SK_EOF'
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="24dp" android:height="24dp" android:viewportWidth="24" android:viewportHeight="24">
+              <path android:strokeColor="#1B2B45" android:strokeWidth="2" android:strokeLineCap="round"
+                  android:pathData="M10.5,10.5 m-5.5,0 a5.5,5.5 0 1,0 11,0 a5.5,5.5 0 1,0 -11,0 M15,15 L20,20" />
+          </vector>
+          SK_EOF
           mkdir -p app/src/main/res/layout
           cat > app/src/main/res/layout/activity_main.xml <<'SK_EOF'
           <?xml version="1.0" encoding="utf-8"?>
-          <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
-              android:layout_width="match_parent" android:layout_height="match_parent"
-              android:orientation="vertical" android:fitsSystemWindows="true">
-              <TextView android:layout_width="match_parent" android:layout_height="wrap_content"
-                  android:text="StatusKeep" android:textSize="26sp" android:textStyle="bold"
-                  android:paddingHorizontal="16dp" android:paddingTop="14dp" />
-              <TextView android:id="@+id/info" android:layout_width="match_parent" android:layout_height="wrap_content"
-                  android:textSize="13sp" android:alpha="0.6" android:paddingHorizontal="16dp" android:paddingBottom="8dp" />
-              <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="horizontal">
-                  <TextView android:id="@+id/tab_all" android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1"
-                      android:gravity="center" android:padding="12dp" android:textSize="15sp" android:textStyle="bold" android:text="All" />
-                  <TextView android:id="@+id/tab_photos" android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1"
-                      android:gravity="center" android:padding="12dp" android:textSize="15sp" android:textStyle="bold" android:text="Photos" />
-                  <TextView android:id="@+id/tab_videos" android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1"
-                      android:gravity="center" android:padding="12dp" android:textSize="15sp" android:textStyle="bold" android:text="Videos" />
-                  <TextView android:id="@+id/tab_saved" android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1"
-                      android:gravity="center" android:padding="12dp" android:textSize="15sp" android:textStyle="bold" android:text="Saved" />
+          <FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+              android:layout_width="match_parent" android:layout_height="match_parent">
+              <LinearLayout android:layout_width="match_parent" android:layout_height="match_parent"
+                  android:orientation="vertical" android:fitsSystemWindows="true">
+                  <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content"
+                      android:orientation="horizontal" android:gravity="center_vertical" android:padding="16dp">
+                      <FrameLayout android:layout_width="46dp" android:layout_height="46dp" android:background="@drawable/bg_icon_green">
+                          <ImageView android:layout_width="24dp" android:layout_height="24dp" android:layout_gravity="center"
+                              android:src="@drawable/ic_download" />
+                      </FrameLayout>
+                      <LinearLayout android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1"
+                          android:orientation="vertical" android:paddingStart="12dp">
+                          <TextView android:id="@+id/title" android:layout_width="match_parent" android:layout_height="wrap_content"
+                              android:textSize="22sp" android:textStyle="bold" android:textColor="#0F1B33" android:maxLines="1" />
+                          <TextView android:layout_width="match_parent" android:layout_height="wrap_content"
+                              android:text="WhatsApp Media Saver" android:textSize="12sp" android:textColor="#6B7788" android:maxLines="1" android:ellipsize="end" />
+                      </LinearLayout>
+                      <LinearLayout android:id="@+id/pill_auto" android:layout_width="wrap_content" android:layout_height="wrap_content"
+                          android:orientation="horizontal" android:gravity="center_vertical" android:background="@drawable/bg_pill_gray"
+                          android:paddingHorizontal="12dp" android:paddingVertical="8dp">
+                          <View android:id="@+id/auto_dot" android:layout_width="10dp" android:layout_height="10dp" android:background="@drawable/bg_dot_off" />
+                          <TextView android:layout_width="wrap_content" android:layout_height="wrap_content" android:text="Auto-Save"
+                              android:textSize="13sp" android:textStyle="bold" android:textColor="#3B475C" android:paddingStart="8dp" />
+                      </LinearLayout>
+                      <ImageView android:id="@+id/btn_search" android:layout_width="38dp" android:layout_height="38dp"
+                          android:padding="8dp" android:src="@drawable/ic_search" />
+                      <TextView android:id="@+id/btn_settings" android:layout_width="38dp" android:layout_height="38dp"
+                          android:gravity="center" android:text="⚙" android:textSize="22sp" android:textColor="#1B2B45" />
+                  </LinearLayout>
+                  <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content"
+                      android:orientation="horizontal" android:background="@drawable/bg_segment" android:padding="5dp"
+                      android:layout_marginHorizontal="16dp">
+                      <LinearLayout android:id="@+id/seg_recent" android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1"
+                          android:gravity="center" android:paddingVertical="11dp" android:orientation="horizontal">
+                          <TextView android:id="@+id/lbl_recent" android:layout_width="wrap_content" android:layout_height="wrap_content"
+                              android:text="Recent" android:textSize="15sp" android:textStyle="bold" />
+                          <TextView android:id="@+id/badge_recent" android:layout_width="wrap_content" android:layout_height="wrap_content"
+                              android:layout_marginStart="8dp" android:paddingHorizontal="9dp" android:paddingVertical="2dp"
+                              android:textSize="12sp" android:textStyle="bold" android:background="@drawable/bg_badge_green" />
+                      </LinearLayout>
+                      <LinearLayout android:id="@+id/seg_saved" android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1"
+                          android:gravity="center" android:paddingVertical="11dp" android:orientation="horizontal">
+                          <TextView android:id="@+id/lbl_saved" android:layout_width="wrap_content" android:layout_height="wrap_content"
+                              android:text="Saved" android:textSize="15sp" android:textStyle="bold" />
+                          <TextView android:id="@+id/badge_saved" android:layout_width="wrap_content" android:layout_height="wrap_content"
+                              android:layout_marginStart="8dp" android:paddingHorizontal="9dp" android:paddingVertical="2dp"
+                              android:textSize="12sp" android:textStyle="bold" android:background="@drawable/bg_badge_gray" />
+                      </LinearLayout>
+                      <LinearLayout android:id="@+id/seg_chat" android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1.2"
+                          android:gravity="center" android:paddingVertical="11dp" android:orientation="horizontal">
+                          <TextView android:id="@+id/lbl_chat" android:layout_width="wrap_content" android:layout_height="wrap_content"
+                              android:text="💬 Direct Chat" android:textSize="15sp" android:textStyle="bold" />
+                      </LinearLayout>
+                  </LinearLayout>
+                  <View android:layout_width="match_parent" android:layout_height="1dp" android:layout_marginTop="14dp" android:background="#E6EBF0" />
+                  <LinearLayout android:id="@+id/filter_row" android:layout_width="match_parent" android:layout_height="wrap_content"
+                      android:orientation="horizontal" android:gravity="center_vertical" android:paddingHorizontal="16dp" android:paddingVertical="12dp">
+                      <TextView android:id="@+id/chip_all" android:layout_width="wrap_content" android:layout_height="wrap_content"
+                          android:text="All" android:textSize="14sp" android:textStyle="bold" android:paddingHorizontal="18dp" android:paddingVertical="9dp" />
+                      <TextView android:id="@+id/chip_photos" android:layout_width="wrap_content" android:layout_height="wrap_content"
+                          android:layout_marginStart="8dp" android:text="Photos" android:textSize="14sp" android:textStyle="bold" android:paddingHorizontal="18dp" android:paddingVertical="9dp" />
+                      <TextView android:id="@+id/chip_videos" android:layout_width="wrap_content" android:layout_height="wrap_content"
+                          android:layout_marginStart="8dp" android:text="Videos" android:textSize="14sp" android:textStyle="bold" android:paddingHorizontal="18dp" android:paddingVertical="9dp" />
+                      <View android:layout_width="0dp" android:layout_height="1dp" android:layout_weight="1" />
+                      <TextView android:id="@+id/chip_select" android:layout_width="wrap_content" android:layout_height="wrap_content"
+                          android:textSize="14sp" android:textStyle="bold" android:paddingHorizontal="16dp" android:paddingVertical="9dp" />
+                  </LinearLayout>
+                  <LinearLayout android:id="@+id/banner" android:layout_width="match_parent" android:layout_height="wrap_content"
+                      android:orientation="horizontal" android:gravity="center_vertical" android:background="@drawable/bg_banner"
+                      android:layout_marginHorizontal="16dp" android:layout_marginBottom="8dp" android:padding="14dp" android:visibility="gone">
+                      <TextView android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1"
+                          android:text="Tap cards to select multiple items" android:textSize="14sp" android:textColor="#0E7A52" />
+                      <TextView android:id="@+id/banner_all" android:layout_width="wrap_content" android:layout_height="wrap_content"
+                          android:text="Select All" android:textSize="14sp" android:textStyle="bold" android:textColor="#0E7A52" />
+                  </LinearLayout>
+                  <FrameLayout android:layout_width="match_parent" android:layout_height="0dp" android:layout_weight="1">
+                      <androidx.swiperefreshlayout.widget.SwipeRefreshLayout android:id="@+id/refresh"
+                          android:layout_width="match_parent" android:layout_height="match_parent">
+                          <androidx.recyclerview.widget.RecyclerView android:id="@+id/list"
+                              android:layout_width="match_parent" android:layout_height="match_parent"
+                              android:clipToPadding="false" android:paddingHorizontal="10dp" android:paddingBottom="110dp" />
+                      </androidx.swiperefreshlayout.widget.SwipeRefreshLayout>
+                      <LinearLayout android:id="@+id/empty_box" android:layout_width="match_parent" android:layout_height="wrap_content"
+                          android:layout_gravity="center" android:orientation="vertical" android:gravity="center_horizontal"
+                          android:padding="28dp" android:visibility="gone">
+                          <TextView android:id="@+id/empty" android:layout_width="match_parent" android:layout_height="wrap_content"
+                              android:gravity="center" android:textSize="15sp" android:textColor="#6B7788" />
+                          <TextView android:id="@+id/connect" android:layout_width="wrap_content" android:layout_height="wrap_content"
+                              android:layout_marginTop="16dp" android:text="Connect WhatsApp" android:textColor="#FFFFFF" android:textStyle="bold"
+                              android:background="@drawable/bg_btn_green" android:paddingHorizontal="22dp" android:paddingVertical="12dp" android:visibility="gone" />
+                      </LinearLayout>
+                      <LinearLayout android:id="@+id/chat_panel" android:layout_width="match_parent" android:layout_height="wrap_content"
+                          android:orientation="vertical" android:padding="20dp" android:visibility="gone">
+                          <TextView android:layout_width="match_parent" android:layout_height="wrap_content"
+                              android:text="Direct Chat" android:textSize="22sp" android:textStyle="bold" android:textColor="#0F1B33" />
+                          <TextView android:layout_width="match_parent" android:layout_height="wrap_content" android:layout_marginTop="6dp"
+                              android:text="Message a number without saving it as a contact. Include the country code, for example 1876 for Jamaica."
+                              android:textSize="14sp" android:textColor="#6B7788" />
+                          <EditText android:id="@+id/chat_number" android:layout_width="match_parent" android:layout_height="wrap_content"
+                              android:layout_marginTop="16dp" android:hint="Phone number" android:inputType="phone" android:textColor="#0F1B33"
+                              android:background="@drawable/bg_input" android:paddingHorizontal="16dp" android:paddingVertical="14dp" />
+                          <TextView android:id="@+id/chat_open" android:layout_width="match_parent" android:layout_height="wrap_content"
+                              android:layout_marginTop="14dp" android:gravity="center" android:text="Open chat" android:textColor="#FFFFFF"
+                              android:textStyle="bold" android:background="@drawable/bg_btn_green" android:paddingVertical="14dp" />
+                      </LinearLayout>
+                  </FrameLayout>
               </LinearLayout>
-              <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content"
-                  android:orientation="horizontal" android:paddingHorizontal="12dp">
-                  <Button android:id="@+id/choose" style="@style/Widget.AppCompat.Button.Colored"
-                      android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:text="Choose folder" />
-                  <Button android:id="@+id/saveall" style="@style/Widget.AppCompat.Button.Colored"
-                      android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1" android:text="Save all" />
-              </LinearLayout>
-              <androidx.appcompat.widget.SwitchCompat android:id="@+id/auto"
-                  android:layout_width="match_parent" android:layout_height="wrap_content"
-                  android:text="Auto-save new statuses" android:paddingHorizontal="16dp" android:paddingVertical="8dp" />
-              <FrameLayout android:layout_width="match_parent" android:layout_height="0dp" android:layout_weight="1">
-                  <androidx.swiperefreshlayout.widget.SwipeRefreshLayout android:id="@+id/refresh"
-                      android:layout_width="match_parent" android:layout_height="match_parent">
-                      <androidx.recyclerview.widget.RecyclerView android:id="@+id/list"
-                          android:layout_width="match_parent" android:layout_height="match_parent" />
-                  </androidx.swiperefreshlayout.widget.SwipeRefreshLayout>
-                  <TextView android:id="@+id/empty" android:layout_width="match_parent" android:layout_height="wrap_content"
-                      android:layout_gravity="center" android:gravity="center" android:padding="28dp"
-                      android:textSize="15sp" android:visibility="gone" />
-              </FrameLayout>
               <LinearLayout android:id="@+id/selbar" android:layout_width="match_parent" android:layout_height="wrap_content"
-                  android:orientation="horizontal" android:gravity="center_vertical" android:padding="8dp"
-                  android:background="#0F766E" android:visibility="gone">
-                  <TextView android:id="@+id/selcount" android:layout_width="0dp" android:layout_height="wrap_content"
-                      android:layout_weight="1" android:paddingStart="8dp" android:textColor="#FFFFFF" android:textStyle="bold" />
-                  <Button android:id="@+id/selaction" style="@style/Widget.AppCompat.Button.Borderless"
-                      android:layout_width="wrap_content" android:layout_height="wrap_content" android:textColor="#FFFFFF" />
-                  <Button android:id="@+id/selcancel" style="@style/Widget.AppCompat.Button.Borderless"
-                      android:layout_width="wrap_content" android:layout_height="wrap_content" android:textColor="#FFFFFF" android:text="Cancel" />
+                  android:layout_gravity="bottom" android:layout_marginHorizontal="16dp" android:layout_marginBottom="28dp"
+                  android:orientation="horizontal" android:gravity="center_vertical" android:background="@drawable/bg_bar"
+                  android:elevation="10dp" android:padding="12dp" android:visibility="gone">
+                  <TextView android:id="@+id/sel_x" android:layout_width="wrap_content" android:layout_height="wrap_content"
+                      android:text="✕" android:textSize="18sp" android:textColor="#9AA5B4" android:padding="10dp" />
+                  <TextView android:id="@+id/sel_count" android:layout_width="0dp" android:layout_height="wrap_content" android:layout_weight="1"
+                      android:textSize="17sp" android:textStyle="bold" android:textColor="#FFFFFF" />
+                  <TextView android:id="@+id/sel_primary" android:layout_width="wrap_content" android:layout_height="wrap_content"
+                      android:background="@drawable/bg_btn_green" android:textColor="#FFFFFF" android:textStyle="bold" android:textSize="15sp"
+                      android:gravity="center_vertical" android:drawablePadding="8dp" android:paddingHorizontal="16dp" android:paddingVertical="12dp" />
+                  <TextView android:id="@+id/sel_delete" android:layout_width="wrap_content" android:layout_height="wrap_content"
+                      android:layout_marginStart="8dp" android:background="@drawable/bg_btn_delete" android:text="🗑 Delete"
+                      android:textColor="#FF8AA5" android:textStyle="bold" android:textSize="15sp" android:paddingHorizontal="16dp" android:paddingVertical="12dp" />
               </LinearLayout>
-          </LinearLayout>
+          </FrameLayout>
           SK_EOF
           mkdir -p app/src/main/res/layout
           cat > app/src/main/res/layout/activity_viewer.xml <<'SK_EOF'
@@ -705,17 +1214,41 @@ jobs:
           cat > app/src/main/res/layout/item_status.xml <<'SK_EOF'
           <?xml version="1.0" encoding="utf-8"?>
           <FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
-              android:layout_width="match_parent" android:layout_height="wrap_content" android:padding="2dp">
-              <ImageView android:id="@+id/thumb" android:layout_width="match_parent" android:layout_height="match_parent"
-                  android:scaleType="centerCrop" android:background="#22000000" />
-              <TextView android:id="@+id/tag" android:layout_width="wrap_content" android:layout_height="wrap_content"
-                  android:layout_gravity="bottom|start" android:layout_margin="6dp"
-                  android:background="#99000000" android:textColor="#FFFFFF" android:textSize="11sp"
-                  android:paddingHorizontal="7dp" android:paddingVertical="2dp" />
-              <TextView android:id="@+id/check" android:layout_width="wrap_content" android:layout_height="wrap_content"
-                  android:layout_gravity="top|end" android:layout_margin="6dp" android:text="✓"
-                  android:background="#0F766E" android:textColor="#FFFFFF" android:textSize="18sp" android:textStyle="bold"
-                  android:paddingHorizontal="8dp" android:visibility="gone" />
+              android:layout_width="match_parent" android:layout_height="wrap_content" android:padding="6dp">
+              <FrameLayout android:id="@+id/card" android:layout_width="match_parent" android:layout_height="match_parent"
+                  android:background="@drawable/bg_card_img" android:clipToOutline="true">
+                  <ImageView android:id="@+id/thumb" android:layout_width="match_parent" android:layout_height="match_parent"
+                      android:scaleType="centerCrop" />
+                  <View android:layout_width="match_parent" android:layout_height="130dp" android:layout_gravity="bottom"
+                      android:background="@drawable/bg_shade" />
+                  <TextView android:id="@+id/pill" android:layout_width="wrap_content" android:layout_height="wrap_content"
+                      android:layout_gravity="top|start" android:layout_margin="12dp" android:background="@drawable/bg_pill_dark"
+                      android:textColor="#FFFFFF" android:textSize="13sp" android:textStyle="bold"
+                      android:paddingHorizontal="10dp" android:paddingVertical="5dp" android:visibility="gone" />
+                  <TextView android:id="@+id/sel" android:layout_width="28dp" android:layout_height="28dp"
+                      android:layout_gravity="top|end" android:layout_margin="12dp" android:gravity="center"
+                      android:textColor="#FFFFFF" android:textStyle="bold" android:textSize="15sp"
+                      android:background="@drawable/bg_sel_off" android:visibility="gone" />
+                  <LinearLayout android:layout_width="wrap_content" android:layout_height="wrap_content"
+                      android:layout_gravity="bottom|start" android:layout_margin="12dp"
+                      android:orientation="horizontal" android:gravity="center_vertical">
+                      <TextView android:id="@+id/avatar" android:layout_width="38dp" android:layout_height="38dp"
+                          android:gravity="center" android:textSize="16sp" android:background="@drawable/bg_avatar" />
+                      <LinearLayout android:layout_width="wrap_content" android:layout_height="wrap_content"
+                          android:orientation="vertical" android:paddingStart="10dp">
+                          <TextView android:id="@+id/name" android:layout_width="wrap_content" android:layout_height="wrap_content"
+                              android:textColor="#FFFFFF" android:textSize="15sp" android:textStyle="bold" />
+                          <TextView android:id="@+id/time" android:layout_width="wrap_content" android:layout_height="wrap_content"
+                              android:textColor="#D5DCE8" android:textSize="12sp" />
+                      </LinearLayout>
+                  </LinearLayout>
+                  <TextView android:id="@+id/savedtag" android:layout_width="wrap_content" android:layout_height="wrap_content"
+                      android:layout_gravity="bottom|end" android:layout_margin="12dp" android:text="Saved"
+                      android:background="@drawable/bg_saved_tag" android:textColor="#FFFFFF" android:textSize="11sp" android:textStyle="bold"
+                      android:paddingHorizontal="8dp" android:paddingVertical="3dp" android:visibility="gone" />
+                  <View android:id="@+id/border" android:layout_width="match_parent" android:layout_height="match_parent"
+                      android:background="@drawable/bg_border_green" android:visibility="gone" />
+              </FrameLayout>
           </FrameLayout>
           SK_EOF
           mkdir -p app/src/main/res/mipmap-anydpi
@@ -728,16 +1261,21 @@ jobs:
           mkdir -p app/src/main/res/values
           cat > app/src/main/res/values/colors.xml <<'SK_EOF'
           <resources>
-              <color name="ic_bg">#0F766E</color>
+              <color name="ic_bg">#0E9A66</color>
           </resources>
           SK_EOF
           mkdir -p app/src/main/res/values
           cat > app/src/main/res/values/themes.xml <<'SK_EOF'
           <resources>
-              <style name="Theme.StatusKeep" parent="Theme.AppCompat.DayNight.NoActionBar">
-                  <item name="colorPrimary">#0F766E</item>
-                  <item name="colorPrimaryDark">#0F766E</item>
-                  <item name="colorAccent">#0F766E</item>
+              <style name="Theme.StatusKeep" parent="Theme.AppCompat.Light.NoActionBar">
+                  <item name="colorPrimary">#0E9A66</item>
+                  <item name="colorPrimaryDark">#F6F8FA</item>
+                  <item name="colorAccent">#0E9A66</item>
+                  <item name="android:windowBackground">#F6F8FA</item>
+                  <item name="android:statusBarColor">#F6F8FA</item>
+                  <item name="android:navigationBarColor">#F6F8FA</item>
+                  <item name="android:windowLightStatusBar">true</item>
+                  <item name="android:windowLightNavigationBar">true</item>
               </style>
           </resources>
           SK_EOF
@@ -774,5 +1312,5 @@ jobs:
       - run: gradle assembleDebug --no-daemon
       - uses: actions/upload-artifact@v4
         with:
-          name: StatusKeep-apk
+          name: StatusVault-apk
           path: app/build/outputs/apk/debug/app-debug.apk
